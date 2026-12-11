@@ -151,11 +151,6 @@ struct Transform {
     mft: IMFTransform,
     gpu: Option<Gpu>,
     layout: Option<Layout>,
-    output_provides: bool,
-    output_buffer_size: u32,
-    /// Reused caller-allocated sample when `!output_provides` (software decode), avoiding
-    /// multi-MB allocations on every `ProcessOutput` call.
-    output_sample: Option<IMFSample>,
     time: i64,
     timings: Timings,
     // Dropped after the COM objects. Keep the decoder on its creating thread so COM
@@ -248,9 +243,6 @@ impl Transform {
                 mft,
                 gpu,
                 layout: None,
-                output_provides: true,
-                output_buffer_size: 0,
-                output_sample: None,
                 time: 0,
                 timings: Timings::default(),
                 _runtime: runtime,
@@ -277,11 +269,6 @@ impl Transform {
                 if t.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
                     self.mft.SetOutputType(0, &t, 0)?;
                     self.layout = layout(&t);
-                    let info = self.mft.GetOutputStreamInfo(0)?;
-                    self.output_provides =
-                        info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-                    self.output_buffer_size = info.cbSize;
-                    self.output_sample = None;
                     return Ok(());
                 }
             }
@@ -336,15 +323,15 @@ impl Transform {
     fn drain(&mut self, out: &mut Vec<Nv12>) -> Result<()> {
         loop {
             // SAFETY: standard ProcessOutput loop; the output buffer's references are
-            // released below (or retained in `self.output_sample` for reuse).
+            // released below.
             unsafe {
-                let sample = if self.output_provides {
+                let info = self.mft.GetOutputStreamInfo(0)?;
+                let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+                let sample = if provides {
                     None
-                } else if let Some(sample) = self.output_sample.take() {
-                    Some(sample)
                 } else {
                     let sample = MFCreateSample()?;
-                    sample.AddBuffer(&MFCreateMemoryBuffer(self.output_buffer_size)?)?;
+                    sample.AddBuffer(&MFCreateMemoryBuffer(info.cbSize)?)?;
                     Some(sample)
                 };
                 let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
@@ -362,19 +349,10 @@ impl Transform {
                 match result {
                     Ok(()) => {
                         if let Some(sample) = sample {
-                            let picture = self.read(&sample);
-                            if !self.output_provides {
-                                self.output_sample = Some(sample);
-                            }
-                            out.push(picture?);
+                            out.push(self.read(&sample)?);
                         }
                     }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                        if !self.output_provides {
-                            self.output_sample = sample;
-                        }
-                        return Ok(());
-                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.choose_output()?,
                     Err(e) => return Err(e).context("decoding failed"),
                 }
