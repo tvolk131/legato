@@ -469,8 +469,14 @@ pub fn decode_frame<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T,
     Ok(postcard::from_bytes(payload)?)
 }
 
+/// Encodes a datagram into a stack buffer, returning the written slice.
+pub fn encode_datagram_into<'a>(msg: &Datagram, buf: &'a mut [u8; 32]) -> &'a [u8] {
+    postcard::to_slice(msg, buf).expect("a 32-byte buffer always fits a Datagram")
+}
+
 pub fn encode_datagram(msg: &Datagram) -> Vec<u8> {
-    postcard::to_stdvec(msg).expect("serializing to a Vec cannot fail")
+    let mut buf = [0u8; 32];
+    encode_datagram_into(msg, &mut buf).to_vec()
 }
 
 pub fn decode_datagram(bytes: &[u8]) -> Result<Datagram, DecodeError> {

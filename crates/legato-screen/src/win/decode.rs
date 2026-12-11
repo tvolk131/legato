@@ -151,6 +151,11 @@ struct Transform {
     mft: IMFTransform,
     gpu: Option<Gpu>,
     layout: Option<Layout>,
+    output_provides: bool,
+    output_buffer_size: u32,
+    /// Reused caller-allocated sample when `!output_provides` (software decode), avoiding
+    /// multi-MB allocations on every `ProcessOutput` call.
+    output_sample: Option<IMFSample>,
     time: i64,
     timings: Timings,
     // Dropped after the COM objects. Keep the decoder on its creating thread so COM
@@ -243,6 +248,9 @@ impl Transform {
                 mft,
                 gpu,
                 layout: None,
+                output_provides: true,
+                output_buffer_size: 0,
+                output_sample: None,
                 time: 0,
                 timings: Timings::default(),
                 _runtime: runtime,
@@ -269,6 +277,11 @@ impl Transform {
                 if t.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
                     self.mft.SetOutputType(0, &t, 0)?;
                     self.layout = layout(&t);
+                    let info = self.mft.GetOutputStreamInfo(0)?;
+                    self.output_provides =
+                        info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+                    self.output_buffer_size = info.cbSize;
+                    self.output_sample = None;
                     return Ok(());
                 }
             }
@@ -323,15 +336,15 @@ impl Transform {
     fn drain(&mut self, out: &mut Vec<Nv12>) -> Result<()> {
         loop {
             // SAFETY: standard ProcessOutput loop; the output buffer's references are
-            // released below.
+            // released below (or retained in `self.output_sample` for reuse).
             unsafe {
-                let info = self.mft.GetOutputStreamInfo(0)?;
-                let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-                let sample = if provides {
+                let sample = if self.output_provides {
                     None
+                } else if let Some(sample) = self.output_sample.take() {
+                    Some(sample)
                 } else {
                     let sample = MFCreateSample()?;
-                    sample.AddBuffer(&MFCreateMemoryBuffer(info.cbSize)?)?;
+                    sample.AddBuffer(&MFCreateMemoryBuffer(self.output_buffer_size)?)?;
                     Some(sample)
                 };
                 let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
@@ -349,10 +362,19 @@ impl Transform {
                 match result {
                     Ok(()) => {
                         if let Some(sample) = sample {
-                            out.push(self.read(&sample)?);
+                            let picture = self.read(&sample);
+                            if !self.output_provides {
+                                self.output_sample = Some(sample);
+                            }
+                            out.push(picture?);
                         }
                     }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        if !self.output_provides {
+                            self.output_sample = sample;
+                        }
+                        return Ok(());
+                    }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.choose_output()?,
                     Err(e) => return Err(e).context("decoding failed"),
                 }
@@ -431,9 +453,13 @@ pub(super) fn copy_nv12(
         .context("NV12 picture is too large")?;
     let mut data = Vec::with_capacity(size);
     for (start, count) in [(0, h), (chroma_at, h / 2)] {
-        for row in 0..count {
-            let at = start + row * stride;
-            data.extend_from_slice(&bytes[at..at + w]);
+        if stride == w {
+            data.extend_from_slice(&bytes[start..start + count * w]);
+        } else {
+            for row in 0..count {
+                let at = start + row * stride;
+                data.extend_from_slice(&bytes[at..at + w]);
+            }
         }
     }
     Ok(Nv12 {
@@ -490,6 +516,17 @@ mod tests {
         bytes[8..12].copy_from_slice(&[5, 6, 7, 8]);
         bytes[32..36].copy_from_slice(&[9, 10, 11, 12]);
         let picture = copy_nv12(&bytes, 4, 2, 8, 4).unwrap();
+        assert_eq!((picture.width, picture.height, picture.stride), (4, 2, 4));
+        assert_eq!(picture.data, (1..=12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn nv12_contiguous_pitch_copies_each_plane_intact() {
+        // pitch == width (4), coded height 4 (extra padded luma rows), visible 4 × 2.
+        let mut bytes = vec![255; 24];
+        bytes[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        bytes[16..20].copy_from_slice(&[9, 10, 11, 12]);
+        let picture = copy_nv12(&bytes, 4, 2, 4, 4).unwrap();
         assert_eq!((picture.width, picture.height, picture.stride), (4, 2, 4));
         assert_eq!(picture.data, (1..=12).collect::<Vec<_>>());
     }

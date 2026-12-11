@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
     AfterHandshakeOutcome, Connection, EndpointHooks, PortmapperConfig, QuicTransportConfig,
-    presets,
+    VarInt, presets,
 };
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr};
@@ -176,6 +176,14 @@ impl Net {
         let transport = QuicTransportConfig::builder()
             .keep_alive_interval(Duration::from_secs(1))
             .max_idle_timeout(Some(Duration::from_secs(5).try_into()?))
+            // Keep latest-wins pointer datagrams fresh instead of queueing megabytes
+            // of stale coordinates under congestion.
+            .datagram_send_buffer_size(8 * 1024)
+            .datagram_receive_buffer_size(Some(8 * 1024))
+            // Bound peer-initiated stream concurrency and aggregate receive memory.
+            .max_concurrent_bidi_streams(VarInt::from_u32(32))
+            .max_concurrent_uni_streams(VarInt::from_u32(32))
+            .receive_window(VarInt::from_u32(16 * 1024 * 1024))
             .build();
         let mut builder = if config.relays {
             Endpoint::builder(presets::N0)

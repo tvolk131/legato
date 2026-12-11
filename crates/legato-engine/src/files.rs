@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
@@ -206,10 +205,12 @@ pub(crate) type Completion = (IncomingInfo, Result<PathBuf>);
 
 impl Inbox {
     pub(crate) fn new() -> (Self, mpsc::UnboundedReceiver<Completion>) {
-        Self::with_roots(
-            downloads_dir(),
-            std::env::temp_dir().join("legato-clipboard"),
-        )
+        let clipboard = std::env::temp_dir().join("legato-clipboard");
+        let startup_root = clipboard.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || prune_stale_clipboard_dirs(&startup_root));
+        }
+        Self::with_roots(downloads_dir(), clipboard)
     }
 
     fn with_roots(
@@ -231,7 +232,7 @@ impl Inbox {
     }
 
     /// Starts saving an incoming file. The result arrives on the receiver from `new`.
-    pub(crate) fn receive(&mut self, from: EndpointId, file: Arc<IncomingFile>) {
+    pub(crate) fn receive(&mut self, from: EndpointId, mut file: IncomingFile) {
         let destination = self.reserve(from, &file.header);
         let batch = self.batches.get(&(from, file.header.batch));
         let info = IncomingInfo {
@@ -245,7 +246,7 @@ impl Inbox {
             let result = match destination {
                 Ok(destination) => {
                     let path = destination.path.clone();
-                    save(&file, destination, cancel.as_mut().unwrap())
+                    save(&mut file, destination, cancel.as_mut().unwrap())
                         .await
                         .map(|()| path)
                 }
@@ -268,10 +269,7 @@ impl Inbox {
 
     fn reserve(&mut self, from: EndpointId, header: &FileHeader) -> Result<Destination> {
         let root = match header.purpose {
-            FilePurpose::Clipboard => self
-                .clipboard
-                .join(from.to_string())
-                .join(header.batch.to_string()),
+            FilePurpose::Clipboard => self.clipboard_batch_dir(from, header.batch),
             FilePurpose::Send | FilePurpose::Drop => self.downloads.clone(),
         };
         let key = (from, header.batch);
@@ -347,6 +345,23 @@ impl Inbox {
         }
         let mut paths = self.batches.remove(&key)?.roots;
         paths.sort();
+        if info.header.purpose == FilePurpose::Clipboard {
+            let keep: HashSet<PathBuf> =
+                std::iter::once(self.clipboard_batch_dir(info.from, info.header.batch))
+                    .chain(
+                        self.batches
+                            .iter()
+                            .filter(|(_, b)| b.purpose == Some(FilePurpose::Clipboard))
+                            .map(|(&(peer, batch), _)| self.clipboard_batch_dir(peer, batch)),
+                    )
+                    .collect();
+            let root = self.clipboard.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || prune_clipboard_dirs(&root, &keep));
+            } else {
+                prune_clipboard_dirs(&root, &keep);
+            }
+        }
         Some(Received {
             from: info.from,
             batch: info.header.batch,
@@ -354,10 +369,71 @@ impl Inbox {
             paths,
         })
     }
+
+    fn clipboard_batch_dir(&self, from: EndpointId, batch: u64) -> PathBuf {
+        self.clipboard
+            .join(from.to_string())
+            .join(batch.to_string())
+    }
+}
+
+/// Removes finished/stale clipboard batch directories under `root`, preserving `keep`.
+fn prune_clipboard_dirs(root: &Path, keep: &HashSet<PathBuf>) {
+    let Ok(peers) = fs::read_dir(root) else {
+        return;
+    };
+    for peer_entry in peers.flatten() {
+        let peer_dir = peer_entry.path();
+        if !peer_dir.is_dir() {
+            continue;
+        }
+        let Ok(batches) = fs::read_dir(&peer_dir) else {
+            continue;
+        };
+        let mut remaining = false;
+        for batch_entry in batches.flatten() {
+            let batch_dir = batch_entry.path();
+            if keep.contains(&batch_dir) {
+                remaining = true;
+            } else {
+                let _ = fs::remove_dir_all(&batch_dir);
+            }
+        }
+        if !remaining {
+            let _ = fs::remove_dir(&peer_dir);
+        }
+    }
+}
+
+/// On startup, keep at most the single most recently modified clipboard batch directory
+/// (in case the user still has it on their clipboard) and remove older leftover batches.
+fn prune_stale_clipboard_dirs(root: &Path) {
+    let Ok(peers) = fs::read_dir(root) else {
+        return;
+    };
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for peer_entry in peers.flatten() {
+        let peer_dir = peer_entry.path();
+        let Ok(batches) = fs::read_dir(&peer_dir) else {
+            continue;
+        };
+        for batch_entry in batches.flatten() {
+            let batch_dir = batch_entry.path();
+            let modified = batch_entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+                newest = Some((modified, batch_dir));
+            }
+        }
+    }
+    let keep: HashSet<PathBuf> = newest.into_iter().map(|(_, p)| p).collect();
+    prune_clipboard_dirs(root, &keep);
 }
 
 async fn save(
-    file: &IncomingFile,
+    file: &mut IncomingFile,
     destination: Destination,
     cancel: &mut watch::Receiver<()>,
 ) -> Result<()> {
@@ -380,7 +456,7 @@ async fn save(
 }
 
 async fn receive_into(
-    file: &IncomingFile,
+    file: &mut IncomingFile,
     out: &mut (impl tokio::io::AsyncWrite + Unpin),
     cancel: &mut watch::Receiver<()>,
 ) -> Result<()> {
@@ -537,11 +613,17 @@ impl Drop for PendingBatch<'_> {
 }
 
 fn rand_batch() -> u64 {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    nanos ^ (std::process::id() as u64) << 32
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        AtomicU64::new((nanos ^ ((std::process::id() as u64) << 32)).max(1))
+    })
+    .fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -610,6 +692,33 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rand_batch_is_strictly_unique_across_back_to_back_calls() {
+        let ids: HashSet<u64> = (0..1024).map(|_| rand_batch()).collect();
+        assert_eq!(ids.len(), 1024);
+    }
+
+    #[test]
+    fn prune_clipboard_dirs_removes_stale_batches_and_keeps_active() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("peer-a").join("1");
+        let kept = root.path().join("peer-a").join("2");
+        let other_peer = root.path().join("peer-b").join("9");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        fs::create_dir_all(&other_peer).unwrap();
+        fs::write(old.join("stale.txt"), "old").unwrap();
+        fs::write(kept.join("fresh.txt"), "new").unwrap();
+        fs::write(other_peer.join("old.txt"), "bye").unwrap();
+
+        let keep = HashSet::from([kept.clone()]);
+        prune_clipboard_dirs(root.path(), &keep);
+
+        assert!(!old.exists());
+        assert!(kept.join("fresh.txt").exists());
+        assert!(!root.path().join("peer-b").exists());
     }
 }
 

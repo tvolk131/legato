@@ -110,7 +110,7 @@ struct KeyTargets: Decodable, Equatable {
 private func takeBridgeJSON(_ pointer: UnsafeMutablePointer<CChar>?) -> Data? {
     guard let pointer else { return nil }
     defer { legato_free(pointer) }
-    return Data(String(cString: pointer).utf8)
+    return Data(bytes: pointer, count: strlen(pointer))
 }
 
 struct Preferences: Decodable, Equatable {
@@ -143,10 +143,14 @@ struct Snapshot: Decodable, Equatable {
     var reveal: Reveal?
     var arrangement = Arrangement()
 
-    static func decode(_ data: Data) throws -> Snapshot {
+    private static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(Snapshot.self, from: data)
+        return decoder
+    }()
+
+    static func decode(_ data: Data) throws -> Snapshot {
+        try decoder.decode(Snapshot.self, from: data)
     }
 }
 
@@ -159,6 +163,8 @@ enum Page: String, CaseIterable, Identifiable {
 /// Owns calls into the Rust engine, off the main thread. Some calls block briefly
 /// (starting, turning sharing off, quitting) while input is handed back.
 actor Bridge {
+    private let replyDecoder = JSONDecoder()
+
     func start() -> Bool { legato_start() }
 
     func snapshot() throws -> Snapshot {
@@ -168,7 +174,7 @@ actor Bridge {
     func command(_ json: String) throws {
         struct Reply: Decodable { var ok: Bool; var error: String? }
         let data = try take(json.withCString { legato_command($0) })
-        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        let reply = try replyDecoder.decode(Reply.self, from: data)
         if !reply.ok { throw LegatoError(reply.error ?? "The operation failed.") }
     }
 
@@ -177,7 +183,7 @@ actor Bridge {
     private func take(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Data {
         guard let pointer else { throw LegatoError("Legato returned no data.") }
         defer { legato_free(pointer) }
-        return Data(String(cString: pointer).utf8)
+        return Data(bytes: pointer, count: strlen(pointer))
     }
 }
 

@@ -18,13 +18,13 @@ block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSCursor", "NSImage", "NSGraphicsContext", "NSImageRep", "objc2-core-graphics"] }
-objc2-core-foundation = "0.3.2"
-objc2-core-graphics = "0.3.2"
-objc2-core-media = "0.3.2"
-objc2-core-video = "0.3.2"
-objc2-foundation = "0.3.2"
-objc2-screen-capture-kit = "0.3.2"
-objc2-video-toolbox = "0.3.2"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGDisplayConfiguration", "CGDisplayStream", "CGError", "CGEvent", "CGGeometry", "CGImage"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSString", "NSValue", "objc2-core-foundation"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTCompressionProperties", "VTCompressionSession", "VTErrors", "VTPixelTransferProperties", "VTPixelTransferSession", "VTSession", "objc2-core-media", "objc2-core-video"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
@@ -43,9 +43,7 @@ workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 legato-macos.workspace = true
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
-objc2-core-foundation = "0.3.2"
-objc2-core-graphics = "0.3.2"
-objc2-core-video = "0.3.2"
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "bitflags"] }
 
 [[test]]
 name = "mac_display_dpi"

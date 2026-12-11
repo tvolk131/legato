@@ -648,7 +648,7 @@ mod viewer {
 
     /// Decodes one of the Mac's video tracks until it ends, showing its pictures in
     /// the viewer when they're the newest of any track.
-    pub(crate) fn decode(video: Arc<IncomingVideo>, session: Arc<Session>, showing: Arc<Showing>) {
+    pub(crate) fn decode(mut video: IncomingVideo, session: Arc<Session>, showing: Arc<Showing>) {
         let track = video.track;
         // Bounded, so a slow decoder slows the stream down (and the Mac skips pictures)
         // rather than falling ever further behind.

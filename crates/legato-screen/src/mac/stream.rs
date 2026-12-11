@@ -219,6 +219,14 @@ impl Encoding {
         }
     }
 
+    /// When an in-flight frame needs to be flushed if no newer picture arrives.
+    fn flush_deadline(&self) -> Option<Instant> {
+        self.in_flight.then(|| {
+            self.last_encode
+                .map_or_else(Instant::now, |t| t + self.interval.mul_f64(FLUSH_AFTER))
+        })
+    }
+
     /// Pictures the encoder dropped since the last call.
     fn newly_dropped(&mut self) -> u32 {
         let dropped = self.encoder.dropped();
@@ -406,6 +414,10 @@ impl Stages {
         self.encoded.add(time);
     }
 
+    fn report_deadline(&self) -> Option<Instant> {
+        (self.captured.count > 0).then(|| self.since + STAGES_EVERY)
+    }
+
     /// Every [`STAGES_EVERY`], a line for the log, if any picture came; starts over.
     fn report(&mut self) -> Option<String> {
         if self.since.elapsed() < STAGES_EVERY {
@@ -499,15 +511,54 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    /// The encoder thread: encodes the newest picture whenever there is one, and every
-    /// [`TICK`] sends frames left in flight and sharpens a still screen.
+    /// The earliest time the encoder thread needs to wake on its own (to flush an
+    /// in-flight frame, sharpen/touch up a still screen, or emit a stage summary), or
+    /// `None` when completely idle.
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut deadline = {
+            let p = self.pipeline.lock().unwrap();
+            let mut d = p.sharp.flush_deadline();
+            if let Some(m) = &p.moving
+                && let Some(md) = m.encoding.flush_deadline()
+            {
+                d = Some(d.map_or(md, |cur| cur.min(md)));
+            }
+            if let Some(mut pd) = p.policy.next_tick(now) {
+                // If sharp is currently backlogged on the network, avoid spinning at 0 ms
+                // while waiting for `set_backlogged(SHARP, false)` to wake us.
+                if pd <= now && self.backlogged[SHARP as usize].load(Ordering::Relaxed) {
+                    pd = now + TICK;
+                }
+                d = Some(d.map_or(pd, |cur| cur.min(pd)));
+            }
+            d
+        };
+        if let Some(sd) = self.stages.lock().unwrap().report_deadline() {
+            deadline = Some(deadline.map_or(sd, |cur| cur.min(sd)));
+        }
+        deadline
+    }
+
+    /// The encoder thread: encodes the newest picture whenever there is one, and wakes
+    /// only when a frame in flight needs flushing, a still screen needs sharpening, or
+    /// a stage summary is due.
     fn encode_loop(&self) {
-        let mut last_tick = Instant::now();
         while !self.stop.load(Ordering::Relaxed) {
+            let deadline = self.next_deadline(Instant::now());
             let waiting = {
                 let mut inbox = self.inbox.lock().unwrap();
-                if inbox.is_none() {
-                    inbox = self.wake.wait_timeout(inbox, TICK).unwrap().0;
+                if inbox.is_none() && !self.stop.load(Ordering::Relaxed) {
+                    inbox = match deadline {
+                        Some(at) => {
+                            let wait = at.saturating_duration_since(Instant::now());
+                            if wait.is_zero() {
+                                inbox
+                            } else {
+                                self.wake.wait_timeout(inbox, wait).unwrap().0
+                            }
+                        }
+                        None => self.wake.wait(inbox).unwrap(),
+                    };
                 }
                 inbox.take()
             };
@@ -515,10 +566,7 @@ impl Shared {
                 self.stages.lock().unwrap().waited.add(w.arrived.elapsed());
                 self.on_picture(w.image, w.shown_at, w.changed);
             }
-            if last_tick.elapsed() >= TICK {
-                last_tick = Instant::now();
-                self.on_tick();
-            }
+            self.on_tick();
             if let Some(line) = self.stages.lock().unwrap().report() {
                 tracing::info!("{line}");
             }
@@ -653,6 +701,7 @@ impl DisplayStream {
         self.capture
             .reconfigure(config.stream_width, config.stream_height, config.fps)?;
         *current = config;
+        self.shared.wake.notify_one();
         Ok(())
     }
 
@@ -684,6 +733,8 @@ impl DisplayStream {
             picture.shown_at = Instant::now();
             self.shared.run(&mut p, decision, &picture, false);
         }
+        drop(p);
+        self.shared.wake.notify_one();
     }
 
     /// While a track's frames back up on the network, its new pictures are skipped
@@ -691,6 +742,9 @@ impl DisplayStream {
     pub fn set_backlogged(&self, track: u8, backlogged: bool) {
         if let Some(b) = self.shared.backlogged.get(track as usize) {
             b.store(backlogged, Ordering::Relaxed);
+            if !backlogged {
+                self.shared.wake.notify_one();
+            }
         }
     }
 

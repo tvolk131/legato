@@ -1,5 +1,6 @@
 use std::assert_matches;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use legato_net::{Net, NetConfig, Session, SessionEvent};
@@ -328,7 +329,7 @@ async fn failed_writes_flushes_reservations_and_missing_acknowledgments_never_re
                 .send_file(header("test.txt", mode, 1), &mut b"hello".as_slice())
                 .await
         });
-        let file = match next(&mut events).await {
+        let mut file = match next(&mut events).await {
             SessionEvent::File { file, .. } => file,
             e => panic!("{e:?}"),
         };
@@ -336,7 +337,7 @@ async fn failed_writes_flushes_reservations_and_missing_acknowledgments_never_re
             0 | 1 => {
                 let (_keep, mut cancel) = watch::channel(());
                 let result = receive_into(
-                    &file,
+                    &mut file,
                     &mut FailingWriter {
                         on_flush: mode == 1,
                     },
@@ -352,7 +353,7 @@ async fn failed_writes_flushes_reservations_and_missing_acknowledgments_never_re
                     root.path().join("clipboard"),
                 );
                 fs::write(&inbox.downloads, "existing file").unwrap();
-                inbox.receive(nodes[0].id(), file.clone());
+                inbox.receive(nodes[0].id(), file);
                 let (info, result) = timeout(Duration::from_secs(5), done.recv())
                     .await
                     .unwrap()

@@ -340,7 +340,7 @@ async fn blobs_and_files_arrive_intact() {
         let contents = contents.clone();
         tokio::spawn(async move { session.send_file(header, &mut contents.as_slice()).await })
     };
-    let file = match timeout(Duration::from_secs(10), b_events.recv())
+    let mut file = match timeout(Duration::from_secs(10), b_events.recv())
         .await
         .unwrap()
         .unwrap()
@@ -392,7 +392,7 @@ async fn video_frames_arrive_in_order() {
             video.finish();
         })
     };
-    let video = match timeout(Duration::from_secs(10), b_events.recv())
+    let mut video = match timeout(Duration::from_secs(10), b_events.recv())
         .await
         .unwrap()
         .unwrap()
@@ -1206,7 +1206,7 @@ async fn incoming_files_enforce_stall_timeout_and_concurrency_limit() {
         let a_session = a_session.clone();
         tokio::spawn(async move { a_session.send_file(header, &mut reader).await })
     };
-    let file = match timeout(Duration::from_secs(5), be.recv())
+    let mut file = match timeout(Duration::from_secs(5), be.recv())
         .await
         .unwrap()
         .unwrap()
@@ -1267,7 +1267,7 @@ async fn incoming_files_enforce_stall_timeout_and_concurrency_limit() {
     assert_quiet(&mut be, Duration::from_millis(200)).await;
 
     // Drain held files; releasing permits admits the remaining 2 files.
-    for file in held {
+    for mut file in held {
         let expected = file.header.index as u8;
         let mut buf = Vec::new();
         assert_eq!(file.recv(&mut buf).await.unwrap(), 300 * 1024);
@@ -1280,7 +1280,7 @@ async fn incoming_files_enforce_stall_timeout_and_concurrency_limit() {
             .unwrap()
             .unwrap()
         {
-            SessionEvent::File { file, .. } => {
+            SessionEvent::File { mut file, .. } => {
                 let expected = file.header.index as u8;
                 let mut buf = Vec::new();
                 assert_eq!(file.recv(&mut buf).await.unwrap(), 300 * 1024);

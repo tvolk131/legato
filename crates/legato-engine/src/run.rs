@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -142,16 +143,20 @@ pub(crate) async fn run(
 
     // Being driven: inject on a thread of its own.
     let by_peer: Arc<RwLock<HashMap<EndpointId, Arc<Session>>>> = Arc::default();
+    let controlled = Arc::new(AtomicBool::new(false));
     let (inject_tx, inject_rx) = std_mpsc::channel();
     // Peers this machine's own input took over from (they were sent `Yield`).
     let (yielded_tx, mut yielded_rx) = mpsc::unbounded_channel::<EndpointId>();
     let injector = {
         let by_peer = by_peer.clone();
+        let controlled = controlled.clone();
         let invert = config.scrolling.invert_wheel;
         let status = ctx.engine.status.clone();
         std::thread::Builder::new()
             .name("legato-inject".into())
-            .spawn(move || inject_loop(inject_rx, by_peer, invert, status, yielded_tx))?
+            .spawn(move || {
+                inject_loop(inject_rx, by_peer, controlled, invert, status, yielded_tx)
+            })?
     };
 
     // Driving: capture this machine's input. It always runs, so the user's own input is
@@ -162,7 +167,7 @@ pub(crate) async fn run(
     let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel::<(Arc<Session>, Vec<PathBuf>)>();
     let capture = {
         let sessions = sessions.clone();
-        let inject_tx = Mutex::new(inject_tx.clone());
+        let inject_tx = inject_tx.clone();
         let mut filter = ActivityFilter::default();
         Capture::start(
             Controller::new(controller_config(&config), Layout::new(local.clone())),
@@ -195,15 +200,17 @@ pub(crate) async fn run(
                 }
             },
             move |input, origin| {
+                // Avoid waking the injection thread on every local key/click/move while no
+                // peer is driving this machine.
+                if !controlled.load(Ordering::Acquire) {
+                    return;
+                }
                 if filter.feed(Instant::now(), input) {
                     let what = match input {
                         legato_core::LocalInput::Motion { .. } => "the pointer moved",
                         legato_core::LocalInput::Other => "a key, button or scroll",
                     };
-                    let _ = inject_tx
-                        .lock()
-                        .unwrap()
-                        .send(Input::LocalActivity(what, origin));
+                    let _ = inject_tx.send(Input::LocalActivity(what, origin));
                 }
             },
         )?
@@ -756,6 +763,7 @@ fn origin_text(origin: Origin, app_name: impl Fn(i64) -> Option<String>) -> Stri
 fn inject_loop(
     rx: std_mpsc::Receiver<Input>,
     sessions: Arc<RwLock<HashMap<EndpointId, Arc<Session>>>>,
+    controlled_flag: Arc<AtomicBool>,
     invert_wheel: bool,
     status: tokio::sync::broadcast::Sender<Status>,
     yielded: mpsc::UnboundedSender<EndpointId>,
@@ -895,6 +903,7 @@ fn inject_loop(
         }
         if input.receiver.is_controlled() != controlled {
             controlled = input.receiver.is_controlled();
+            controlled_flag.store(controlled, Ordering::Release);
             let _ = status.send(Status::ControlledBy(input.driver.filter(|_| controlled)));
         }
         if stop {

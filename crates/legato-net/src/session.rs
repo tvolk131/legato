@@ -30,6 +30,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOB_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const FILE_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const FILE_BUFFER_SIZE: usize = 256 * 1024;
 const MISMATCH_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const MAX_CONCURRENT_BLOBS: usize = 4;
@@ -57,7 +58,7 @@ pub enum PeerIssue {
     NotPaired,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum SessionEvent {
     Connected(Arc<Session>),
     /// The peer's selected transport path changed (for example from relay to direct).
@@ -87,12 +88,12 @@ pub enum SessionEvent {
     /// A file transfer. Read it with [`IncomingFile::recv`].
     File {
         peer: EndpointId,
-        file: Arc<IncomingFile>,
+        file: IncomingFile,
     },
     /// A video stream (virtual monitor mode). Read frames with [`IncomingVideo::next`].
     Video {
         peer: EndpointId,
-        video: Arc<IncomingVideo>,
+        video: IncomingVideo,
     },
     Disconnected {
         peer: EndpointId,
@@ -104,23 +105,23 @@ pub enum SessionEvent {
 #[derive(Debug)]
 pub struct IncomingFile {
     pub header: legato_proto::FileHeader,
-    recv: tokio::sync::Mutex<Option<RecvStream>>,
-    reply: tokio::sync::Mutex<Option<SendStream>>,
-    permit: tokio::sync::Mutex<Option<OwnedSemaphorePermit>>,
+    recv: Option<RecvStream>,
+    reply: Option<SendStream>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl IncomingFile {
     /// Streams the file's bytes into `out`. Can only be called once.
-    pub async fn recv(&self, out: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<u64> {
+    pub async fn recv(&mut self, out: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<u64> {
         self.recv_with_timeout(out, FILE_STALL_TIMEOUT).await
     }
 
     pub(crate) async fn recv_with_timeout(
-        &self,
+        &mut self,
         out: &mut (impl tokio::io::AsyncWrite + Unpin),
         stall_timeout: Duration,
     ) -> Result<u64> {
-        let mut recv = self.recv.lock().await.take().context("already received")?;
+        let mut recv = self.recv.take().context("already received")?;
         let size = self.header.size.unwrap_or(0);
         let mut copied = 0u64;
         if size > 0 {
@@ -158,19 +159,14 @@ impl IncomingFile {
 
     /// Acknowledge the application's save result, only after flushing its output.
     /// A missing acknowledgment is a failed transfer, never a successful save.
-    pub async fn complete(&self, result: &Result<()>) -> Result<()> {
+    pub async fn complete(mut self, result: &Result<()>) -> Result<()> {
         if result.is_err()
-            && let Some(mut recv) = self.recv.lock().await.take()
+            && let Some(mut recv) = self.recv.take()
         {
             let _ = recv.stop(1u32.into());
         }
         let ack = async {
-            let mut reply = self
-                .reply
-                .lock()
-                .await
-                .take()
-                .context("already acknowledged")?;
+            let mut reply = self.reply.take().context("already acknowledged")?;
             let result: std::result::Result<(), String> = result
                 .as_ref()
                 .map(|_| ())
@@ -180,7 +176,7 @@ impl IncomingFile {
             Ok(())
         }
         .await;
-        self.permit.lock().await.take();
+        self.permit.take();
         ack
     }
 }
@@ -204,22 +200,21 @@ pub struct VideoFrame {
 pub struct IncomingVideo {
     /// Which [`legato_proto::video_track`] it carries.
     pub track: u8,
-    recv: tokio::sync::Mutex<RecvStream>,
+    recv: RecvStream,
 }
 
 impl IncomingVideo {
     /// The next frame, or `None` once the stream ends.
-    pub async fn next(&self) -> Result<Option<VideoFrame>> {
-        let mut recv = self.recv.lock().await;
+    pub async fn next(&mut self) -> Result<Option<VideoFrame>> {
         let mut header = [0u8; VideoFrameHeader::SIZE];
-        match recv.read_exact(&mut header).await {
+        match self.recv.read_exact(&mut header).await {
             Ok(()) => {}
             Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
             Err(e) => return Err(e.into()),
         }
         let header = VideoFrameHeader::decode(header).context("bad video frame header")?;
         let mut data = vec![0u8; header.len as usize];
-        recv.read_exact(&mut data).await?;
+        self.recv.read_exact(&mut data).await?;
         Ok(Some(VideoFrame {
             data,
             keyframe: header.keyframe,
@@ -292,7 +287,8 @@ impl Session {
 
     /// Sends an unreliable datagram. Returns false if it couldn't be sent.
     pub fn send_datagram(&self, msg: &Datagram) -> bool {
-        let bytes = Bytes::from(legato_proto::encode_datagram(msg));
+        let mut buf = [0u8; 32];
+        let bytes = Bytes::copy_from_slice(legato_proto::encode_datagram_into(msg, &mut buf));
         match self.conn.send_datagram(bytes) {
             Ok(()) => {
                 self.datagram_failed.store(false, Ordering::Relaxed);
@@ -364,7 +360,13 @@ impl Session {
                     if n == 0 {
                         bail!("file changed while sending ({sent} of {size} bytes)");
                     }
-                    send.write_all(&buf[..n]).await?;
+                    match timeout(FILE_STALL_TIMEOUT, send.write_all(&buf[..n])).await {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            let _ = send.reset(1u32.into());
+                            bail!("timed out sending file");
+                        }
+                    }
                     sent += n as u64;
                 }
             }
@@ -382,7 +384,7 @@ impl Session {
                 }
             }
         }
-        let saved: std::result::Result<(), String> = timeout(Duration::from_secs(30), saved)
+        let saved: std::result::Result<(), String> = timeout(FILE_ACK_TIMEOUT, saved)
             .await
             .context("timed out waiting for the receiver to save the file")??;
         saved.map_err(|reason| anyhow::anyhow!("receiver could not save the file: {reason}"))
@@ -879,102 +881,116 @@ async fn run(
     let initial_path = session.path();
     let _ = events.send(SessionEvent::Connected(session.clone()));
 
-    let paths = async {
-        let mut stream = conn.paths_stream();
-        let mut last_kind = initial_path.map(|(k, _)| k);
-        while let Some(list) = stream.next().await {
-            let current = selected_path(&list);
-            let kind = current.map(|(k, _)| k);
-            if kind != last_kind {
-                last_kind = kind;
-                let _ = events.send(SessionEvent::PathChanged {
-                    peer,
-                    path: current,
-                });
-            }
-        }
-        // Let the real stream/datagram branches observe and report connection closure.
-        std::future::pending::<Result<()>>().await
-    };
-    let reader = async {
-        while let Some(msg) = read_frame::<Control>(&mut recv).await? {
-            let _ = events.send(SessionEvent::Control { peer, msg });
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    let datagrams = async {
-        loop {
-            let bytes = conn.read_datagram().await?;
-            match legato_proto::decode_datagram(&bytes) {
-                Ok(msg) => {
-                    let _ = events.send(SessionEvent::Datagram { peer, msg });
+    // Run each session loop on its own task so datagram bursts do not repeatedly
+    // re-poll accept_bi/accept_uni and contend on the shared QUIC connection lock.
+    let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+    tasks.spawn({
+        let conn = conn.clone();
+        let events = events.clone();
+        async move {
+            let mut stream = conn.paths_stream();
+            let mut last_kind = initial_path.map(|(k, _)| k);
+            while let Some(list) = stream.next().await {
+                let current = selected_path(&list);
+                let kind = current.map(|(k, _)| k);
+                if kind != last_kind {
+                    last_kind = kind;
+                    let _ = events.send(SessionEvent::PathChanged {
+                        peer,
+                        path: current,
+                    });
                 }
-                Err(e) => tracing::debug!("ignoring bad datagram: {e}"),
+            }
+            // Let the real stream/datagram tasks observe and report connection closure.
+            std::future::pending::<Result<()>>().await
+        }
+    });
+    tasks.spawn({
+        let events = events.clone();
+        async move {
+            while let Some(msg) = read_frame::<Control>(&mut recv).await? {
+                let _ = events.send(SessionEvent::Control { peer, msg });
+            }
+            Ok(())
+        }
+    });
+    tasks.spawn({
+        let conn = conn.clone();
+        let events = events.clone();
+        async move {
+            loop {
+                let bytes = conn.read_datagram().await?;
+                match legato_proto::decode_datagram(&bytes) {
+                    Ok(msg) => {
+                        let _ = events.send(SessionEvent::Datagram { peer, msg });
+                    }
+                    Err(e) => tracing::debug!("ignoring bad datagram: {e}"),
+                }
             }
         }
-        #[allow(unreachable_code)]
-        Ok::<_, anyhow::Error>(())
-    };
-    let writer = async {
+    });
+    tasks.spawn(async move {
         while let Some(msg) = outgoing.recv().await {
             write_frame(&mut send, &msg).await?;
         }
-        Ok::<_, anyhow::Error>(())
-    };
+        Ok(())
+    });
     let blob_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOBS));
-    let blobs = async {
-        loop {
-            let recv = conn.accept_uni().await?;
-            let events = events.clone();
-            let limit = blob_limit.clone();
-            tokio::spawn(async move {
-                if let Err(e) = receive_blob(peer, recv, &events, limit).await {
-                    tracing::debug!("receiving blob failed: {e:#}");
-                }
-            });
+    tasks.spawn({
+        let conn = conn.clone();
+        let events = events.clone();
+        async move {
+            loop {
+                let recv = conn.accept_uni().await?;
+                let events = events.clone();
+                let limit = blob_limit.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = receive_blob(peer, recv, &events, limit).await {
+                        tracing::debug!("receiving blob failed: {e:#}");
+                    }
+                });
+            }
         }
-        #[allow(unreachable_code)]
-        Ok::<_, anyhow::Error>(())
-    };
+    });
     let file_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FILES));
-    let files = async {
-        loop {
-            let permit = file_limit
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("file semaphore never closes");
-            let (reply, mut recv) = conn.accept_bi().await?;
-            let events = events.clone();
-            tokio::spawn(async move {
-                match timeout(HELLO_TIMEOUT, expect_frame(&mut recv)).await {
-                    Ok(Ok(header)) => {
-                        let file = Arc::new(IncomingFile {
-                            header,
-                            recv: tokio::sync::Mutex::new(Some(recv)),
-                            reply: tokio::sync::Mutex::new(Some(reply)),
-                            permit: tokio::sync::Mutex::new(Some(permit)),
-                        });
-                        let _ = events.send(SessionEvent::File { peer, file });
+    tasks.spawn({
+        let conn = conn.clone();
+        let events = events.clone();
+        async move {
+            loop {
+                let permit = file_limit
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("file semaphore never closes");
+                let (reply, mut recv) = conn.accept_bi().await?;
+                let events = events.clone();
+                tokio::spawn(async move {
+                    match timeout(HELLO_TIMEOUT, expect_frame(&mut recv)).await {
+                        Ok(Ok(header)) => {
+                            let file = IncomingFile {
+                                header,
+                                recv: Some(recv),
+                                reply: Some(reply),
+                                permit: Some(permit),
+                            };
+                            let _ = events.send(SessionEvent::File { peer, file });
+                        }
+                        error => {
+                            drop(permit);
+                            tracing::debug!(?error, "receiving file header failed");
+                        }
                     }
-                    error => {
-                        drop(permit);
-                        tracing::debug!(?error, "receiving file header failed");
-                    }
-                }
-            });
+                });
+            }
         }
-        #[allow(unreachable_code)]
-        Ok::<_, anyhow::Error>(())
+    });
+    let result = match tasks.join_next().await {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => Err(e.into()),
+        None => Ok(()),
     };
-    let result = tokio::select! {
-        r = paths => r,
-        r = files => r,
-        r = reader => r,
-        r = datagrams => r,
-        r = writer => r,
-        r = blobs => r,
-    };
+    tasks.abort_all();
     let peer_unpaired = conn
         .close_reason()
         .as_ref()
@@ -1028,10 +1044,10 @@ async fn receive_blob(
         timeout(HELLO_TIMEOUT, recv.read_exact(&mut track))
             .await
             .context("timed out reading video track")??;
-        let video = Arc::new(IncomingVideo {
+        let video = IncomingVideo {
             track: track[0],
-            recv: tokio::sync::Mutex::new(recv),
-        });
+            recv,
+        };
         let _ = events.send(SessionEvent::Video { peer, video });
         return Ok(());
     }
