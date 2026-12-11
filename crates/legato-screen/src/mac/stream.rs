@@ -73,8 +73,10 @@ const SLOW_FRAMES: u32 = 3;
 const CONTINUOUS: f64 = 1.5;
 /// A frame left in flight is sent after this many intervals with nothing following it.
 const FLUSH_AFTER: f64 = 1.25;
-/// How often waiting pictures and frames in flight are looked at.
+/// How often waiting pictures and frames in flight are looked at while backlogged.
 const TICK: Duration = Duration::from_millis(4);
+/// Maximum idle sleep in `encode_loop` as a safety backstop (1 Hz when still).
+const IDLE_BACKSTOP: Duration = Duration::from_secs(1);
 /// Scaling a picture on the GPU takes about this long, whatever the sizes (measured on
 /// an M-series Mac: mostly the round trip).
 const SCALE_COST: Duration = Duration::from_millis(3);
@@ -219,6 +221,14 @@ impl Encoding {
         }
     }
 
+    /// When an in-flight frame needs to be flushed if no newer picture arrives.
+    fn flush_deadline(&self) -> Option<Instant> {
+        self.in_flight.then(|| {
+            self.last_encode
+                .map_or_else(Instant::now, |t| t + self.interval.mul_f64(FLUSH_AFTER))
+        })
+    }
+
     /// Pictures the encoder dropped since the last call.
     fn newly_dropped(&mut self) -> u32 {
         let dropped = self.encoder.dropped();
@@ -323,6 +333,14 @@ impl Pipeline {
     }
 }
 
+#[derive(Default)]
+struct Inbox {
+    waiting: Option<Waiting>,
+    /// Incremented under the inbox lock on every state/stop change so `encode_loop`
+    /// never sleeps past a wakeup that raced with `next_deadline()`.
+    seq: u64,
+}
+
 struct Shared {
     pipeline: Mutex<Pipeline>,
     start: Instant,
@@ -335,8 +353,8 @@ struct Shared {
     /// The newest captured picture not yet taken by the encoder thread. Capture only
     /// drops pictures here, so none queue behind the encoder: a newer one replaces one
     /// still waiting.
-    inbox: Mutex<Option<Waiting>>,
-    /// Wakes the encoder thread for a new picture.
+    inbox: Mutex<Inbox>,
+    /// Wakes the encoder thread for a new picture or deadline/stop change.
     wake: Condvar,
     stages: Arc<Mutex<Stages>>,
 }
@@ -404,6 +422,10 @@ impl Stages {
 
     fn encoded(&mut self, time: Duration) {
         self.encoded.add(time);
+    }
+
+    fn report_deadline(&self) -> Option<Instant> {
+        (self.captured.count > 0).then(|| self.since + STAGES_EVERY)
     }
 
     /// Every [`STAGES_EVERY`], a line for the log, if any picture came; starts over.
@@ -479,7 +501,7 @@ impl Shared {
             .captured
             .add(arrived.saturating_duration_since(shown_at));
         let mut inbox = self.inbox.lock().unwrap();
-        let changed = match inbox.take() {
+        let changed = match inbox.waiting.take() {
             Some(older) => {
                 // The encoder hasn't got to it: this newer picture replaces it, and
                 // carries what changed in it, for the adaptive policy.
@@ -489,36 +511,89 @@ impl Shared {
             }
             None => changed,
         };
-        *inbox = Some(Waiting {
+        inbox.waiting = Some(Waiting {
             image,
             shown_at,
             changed,
             arrived,
         });
+        inbox.seq = inbox.seq.wrapping_add(1);
         drop((inbox, stages));
         self.wake.notify_one();
     }
 
-    /// The encoder thread: encodes the newest picture whenever there is one, and every
-    /// [`TICK`] sends frames left in flight and sharpens a still screen.
+    /// Synchronized wakeup for state changes made outside `encode_loop` (reconfigure,
+    /// keyframe requests, backpressure clearing).
+    fn notify(&self) {
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.seq = inbox.seq.wrapping_add(1);
+        drop(inbox);
+        self.wake.notify_one();
+    }
+
+    /// Synchronized shutdown signal so `encode_loop` cannot miss `stop` before sleeping.
+    fn stop(&self) {
+        let mut inbox = self.inbox.lock().unwrap();
+        self.stop.store(true, Ordering::Release);
+        inbox.seq = inbox.seq.wrapping_add(1);
+        drop(inbox);
+        self.wake.notify_all();
+    }
+
+    /// The earliest time the encoder thread needs to wake on its own (to flush an
+    /// in-flight frame, sharpen/touch up a still screen, or emit a stage summary), or
+    /// `None` when completely idle.
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut deadline = {
+            let p = self.pipeline.lock().unwrap();
+            let mut d = p.sharp.flush_deadline();
+            if let Some(m) = &p.moving
+                && let Some(md) = m.encoding.flush_deadline()
+            {
+                d = Some(d.map_or(md, |cur| cur.min(md)));
+            }
+            if let Some(mut pd) = p.policy.next_tick(now) {
+                // If sharp is currently backlogged on the network, avoid spinning at 0 ms
+                // while waiting for `set_backlogged(SHARP, false)` to wake us.
+                if pd <= now && self.backlogged[SHARP as usize].load(Ordering::Relaxed) {
+                    pd = now + TICK;
+                }
+                d = Some(d.map_or(pd, |cur| cur.min(pd)));
+            }
+            d
+        };
+        if let Some(sd) = self.stages.lock().unwrap().report_deadline() {
+            deadline = Some(deadline.map_or(sd, |cur| cur.min(sd)));
+        }
+        deadline
+    }
+
+    /// The encoder thread: encodes the newest picture whenever there is one, and wakes
+    /// only when a frame in flight needs flushing, a still screen needs sharpening, or
+    /// a stage summary is due.
     fn encode_loop(&self) {
-        let mut last_tick = Instant::now();
-        while !self.stop.load(Ordering::Relaxed) {
+        while !self.stop.load(Ordering::Acquire) {
+            let seq = self.inbox.lock().unwrap().seq;
+            let deadline = self.next_deadline(Instant::now());
             let waiting = {
                 let mut inbox = self.inbox.lock().unwrap();
-                if inbox.is_none() {
-                    inbox = self.wake.wait_timeout(inbox, TICK).unwrap().0;
+                if inbox.waiting.is_none() && inbox.seq == seq && !self.stop.load(Ordering::Acquire)
+                {
+                    let wait = match deadline {
+                        Some(at) => at.saturating_duration_since(Instant::now()),
+                        None => IDLE_BACKSTOP,
+                    };
+                    if !wait.is_zero() {
+                        inbox = self.wake.wait_timeout(inbox, wait).unwrap().0;
+                    }
                 }
-                inbox.take()
+                inbox.waiting.take()
             };
             if let Some(w) = waiting {
                 self.stages.lock().unwrap().waited.add(w.arrived.elapsed());
                 self.on_picture(w.image, w.shown_at, w.changed);
             }
-            if last_tick.elapsed() >= TICK {
-                last_tick = Instant::now();
-                self.on_tick();
-            }
+            self.on_tick();
             if let Some(line) = self.stages.lock().unwrap().report() {
                 tracing::info!("{line}");
             }
@@ -596,7 +671,7 @@ impl DisplayStream {
             backlogged: [AtomicBool::new(false), AtomicBool::new(false)],
             missed: AtomicU32::new(0),
             stop: AtomicBool::new(false),
-            inbox: Mutex::new(None),
+            inbox: Mutex::new(Inbox::default()),
             wake: Condvar::new(),
             stages: outlet.stages.clone(),
         });
@@ -653,6 +728,7 @@ impl DisplayStream {
         self.capture
             .reconfigure(config.stream_width, config.stream_height, config.fps)?;
         *current = config;
+        self.shared.notify();
         Ok(())
     }
 
@@ -684,6 +760,8 @@ impl DisplayStream {
             picture.shown_at = Instant::now();
             self.shared.run(&mut p, decision, &picture, false);
         }
+        drop(p);
+        self.shared.notify();
     }
 
     /// While a track's frames back up on the network, its new pictures are skipped
@@ -691,6 +769,9 @@ impl DisplayStream {
     pub fn set_backlogged(&self, track: u8, backlogged: bool) {
         if let Some(b) = self.shared.backlogged.get(track as usize) {
             b.store(backlogged, Ordering::Relaxed);
+            if !backlogged {
+                self.shared.notify();
+            }
         }
     }
 
@@ -702,8 +783,7 @@ impl DisplayStream {
 
 impl Drop for DisplayStream {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_all();
+        self.shared.stop();
         if let Some(ticker) = self.ticker.take() {
             let _ = ticker.join();
         }
@@ -792,7 +872,7 @@ mod tests {
             backlogged: [AtomicBool::new(false), AtomicBool::new(false)],
             missed: AtomicU32::new(0),
             stop: AtomicBool::new(false),
-            inbox: Mutex::new(None),
+            inbox: Mutex::new(Inbox::default()),
             wake: Condvar::new(),
             stages: outlet.stages.clone(),
         });
@@ -821,8 +901,7 @@ mod tests {
             shared.deliver(pictures[n as usize % pictures.len()].clone(), due, 0.5);
         }
         std::thread::sleep(Duration::from_millis(300));
-        shared.stop.store(true, Ordering::Relaxed);
-        shared.wake.notify_all();
+        shared.stop();
         encoder.join().unwrap();
 
         let delays = delays.lock().unwrap().clone();

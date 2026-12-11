@@ -782,6 +782,11 @@ impl App {
             }
             Message::ViewerCursorChanged => {}
             Message::Stats(on) => {
+                if on {
+                    let _ = viewer::take_worst_display_latency();
+                } else if let Some(viewer) = &mut self.viewer {
+                    viewer.stats = None;
+                }
                 self.save_config(|c| c.extend.stats = on);
             }
             Message::ToggleStats(id) => {
@@ -1066,7 +1071,11 @@ impl App {
                 Subscription::batch([
                     Subscription::run_with(engine.clone(), frames_stream),
                     Subscription::run_with(engine.clone(), cursor_stream),
-                    Subscription::run_with(engine, stats_stream),
+                    if self.model.config.extend.stats {
+                        Subscription::run_with(engine, stats_stream)
+                    } else {
+                        Subscription::none()
+                    },
                 ])
             } else {
                 Subscription::none()
@@ -1093,32 +1102,40 @@ impl App {
                 Subscription::none()
             },
             window::close_events().map(Message::WindowClosed),
-            iced::event::listen_with(|event, _, window| match event {
+            // Keep FileDropped active for both the main window and the viewer window.
+            iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Window(window::Event::FileDropped(path)) => {
                     Some(Message::FileDropped(path))
                 }
-                iced::Event::Window(window::Event::Opened { position, size }) => {
-                    Some(Message::ViewerChanged(window, position, Some(size)))
-                }
-                iced::Event::Window(window::Event::Moved(position)) => {
-                    Some(Message::ViewerChanged(window, Some(position), None))
-                }
-                iced::Event::Window(window::Event::Resized(size)) => {
-                    Some(Message::ViewerChanged(window, None, Some(size)))
-                }
-                iced::Event::Window(window::Event::Rescaled(scale)) => {
-                    Some(Message::ViewerScale(window, scale))
-                }
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F11),
-                    ..
-                }) => Some(Message::ToggleFullscreen(window)),
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F10),
-                    ..
-                }) => Some(Message::ToggleStats(window)),
                 _ => None,
             }),
+            if self.viewer.is_some() {
+                iced::event::listen_with(|event, _, window| match event {
+                    iced::Event::Window(window::Event::Opened { position, size }) => {
+                        Some(Message::ViewerChanged(window, position, Some(size)))
+                    }
+                    iced::Event::Window(window::Event::Moved(position)) => {
+                        Some(Message::ViewerChanged(window, Some(position), None))
+                    }
+                    iced::Event::Window(window::Event::Resized(size)) => {
+                        Some(Message::ViewerChanged(window, None, Some(size)))
+                    }
+                    iced::Event::Window(window::Event::Rescaled(scale)) => {
+                        Some(Message::ViewerScale(window, scale))
+                    }
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F11),
+                        ..
+                    }) => Some(Message::ToggleFullscreen(window)),
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F10),
+                        ..
+                    }) => Some(Message::ToggleStats(window)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
         ])
     }
 }

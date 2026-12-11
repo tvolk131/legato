@@ -120,6 +120,7 @@ struct State {
     options: CaptureOptions,
     commands: mpsc::Receiver<Command>,
     out: Vec<Action>,
+    draining: Vec<Action>,
     window: HWND,
     /// Where the cursor is pinned while captured.
     pin: Option<POINT>,
@@ -141,11 +142,18 @@ struct State {
 }
 
 /// Where the pointer is relative to a portal's picture, for the log.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Where {
     Picture,
-    /// Over the picture, but another window is in front of it there.
-    Covered(String),
+    /// Over the picture, but another window (by raw HWND value) is in front of it there.
+    Covered(isize),
+    Off,
+}
+
+#[derive(Clone, Copy)]
+enum PortalProbe {
+    Hit(Point),
+    Covered(HWND),
     Off,
 }
 
@@ -171,7 +179,9 @@ impl State {
 
     fn drain(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
-        for action in std::mem::take(&mut self.out) {
+        let mut actions = std::mem::take(&mut self.draining);
+        std::mem::swap(&mut actions, &mut self.out);
+        for action in actions.drain(..) {
             if matches!(
                 action,
                 Action::Capture
@@ -245,6 +255,7 @@ impl State {
                 other => (self.sink)(other),
             }
         }
+        self.draining = actions;
         effects
     }
 
@@ -307,9 +318,9 @@ impl State {
                     let on_screen =
                         clamp_to_displays(&self.controller, Point::new(pos.x as f64, pos.y as f64));
                     let at = Point::new(on_screen.x as f64, on_screen.y as f64);
-                    let hit = self.portal_hit(on_screen);
-                    self.note_where(on_screen, hit.is_some());
-                    if let Some(picture_at) = hit {
+                    let probe = self.probe_portal(on_screen);
+                    self.note_where(probe);
+                    if let Some(PortalProbe::Hit(picture_at)) = probe {
                         return self.handle(Event::PortalMotion {
                             at: picture_at,
                             pos: at,
@@ -409,35 +420,31 @@ impl State {
 
     /// Logs when the pointer moves onto, off or behind something over a portal's
     /// picture: when input goes to the wrong machine, this says why.
-    fn note_where(&mut self, pos: POINT, hit: bool) {
-        if self.controller.portal().is_none() {
+    fn note_where(&mut self, probe: Option<PortalProbe>) {
+        let Some(probe) = probe else {
             self.where_ = None;
             return;
-        }
-        let p = Point::new(pos.x as f64, pos.y as f64);
-        let now = if hit {
-            Where::Picture
-        } else if self.portal_picture().is_some_and(|r| r.contains(p)) {
-            // SAFETY: window queries; a stale handle just fails them.
-            let root = unsafe { GetAncestor(WindowFromPoint(pos), GA_ROOT) };
-            Where::Covered(describe(root))
-        } else {
-            Where::Off
         };
-        if self.where_.as_ref() == Some(&now) {
+        let now = match probe {
+            PortalProbe::Hit(_) => Where::Picture,
+            PortalProbe::Covered(root) => Where::Covered(root.0 as isize),
+            PortalProbe::Off => Where::Off,
+        };
+        if self.where_ == Some(now) {
             return;
         }
-        match &now {
-            Where::Picture => {
+        match probe {
+            PortalProbe::Hit(_) => {
                 tracing::info!("The pointer is on the Mac's display: input goes there.")
             }
-            Where::Covered(by) => tracing::info!(
-                "The Mac's display is covered here by {by}, so input stays on this PC."
+            PortalProbe::Covered(root) => tracing::info!(
+                "The Mac's display is covered here by {}, so input stays on this PC.",
+                describe(root)
             ),
-            Where::Off if self.where_.is_some() => {
+            PortalProbe::Off if self.where_.is_some() => {
                 tracing::info!("The pointer left the Mac's display.");
             }
-            Where::Off => {}
+            PortalProbe::Off => {}
         }
         self.where_ = Some(now);
     }
@@ -499,25 +506,43 @@ impl State {
         .1
     }
 
+    /// Checks whether `pos` is over the portal's picture, covered by another window, or
+    /// outside the picture, querying the OS window hierarchy only when inside the rect.
+    fn probe_portal(&self, pos: POINT) -> Option<PortalProbe> {
+        let portal = self.controller.portal()?;
+        let Some(picture) = self.portal_picture() else {
+            return Some(PortalProbe::Off);
+        };
+        let p = Point::new(pos.x as f64, pos.y as f64);
+        if !picture.contains(p) {
+            return Some(PortalProbe::Off);
+        }
+        let window = HWND(portal.window as usize as *mut core::ffi::c_void);
+        // SAFETY: window queries; a stale handle just fails them.
+        let under = unsafe { WindowFromPoint(pos) };
+        let root = if under.is_invalid() {
+            HWND::default()
+        } else {
+            // SAFETY: as above.
+            unsafe { GetAncestor(under, GA_ROOT) }
+        };
+        if !under.is_invalid() && root == window {
+            Some(PortalProbe::Hit(Point::new(
+                (p.x - picture.x) / picture.width,
+                (p.y - picture.y) / picture.height,
+            )))
+        } else {
+            Some(PortalProbe::Covered(root))
+        }
+    }
+
     /// Where on the portal's picture `pos` is (0..1 each way), if it's over it and the
     /// portal window isn't covered there.
     fn portal_hit(&self, pos: POINT) -> Option<Point> {
-        let portal = self.controller.portal()?;
-        let window = HWND(portal.window as usize as *mut core::ffi::c_void);
-        // SAFETY: a window query; a stale handle just fails it.
-        let under = unsafe { WindowFromPoint(pos) };
-        // SAFETY: as above.
-        if under.is_invalid() || unsafe { GetAncestor(under, GA_ROOT) } != window {
-            return None;
+        match self.probe_portal(pos) {
+            Some(PortalProbe::Hit(at)) => Some(at),
+            _ => None,
         }
-        let picture = self.portal_picture()?;
-        let p = Point::new(pos.x as f64, pos.y as f64);
-        picture.contains(p).then(|| {
-            Point::new(
-                (p.x - picture.x) / picture.width,
-                (p.y - picture.y) / picture.height,
-            )
-        })
     }
 
     /// Where the portal window draws the peer's display, in screen coordinates.
@@ -956,6 +981,7 @@ fn run(
             options,
             commands,
             out: Vec::new(),
+            draining: Vec::new(),
             window,
             pin: None,
             last_pos: None,
@@ -1072,6 +1098,7 @@ mod tests {
             options: CaptureOptions::default(),
             commands,
             out: vec![],
+            draining: vec![],
             window: HWND::default(),
             pin: None,
             last_pos: None,

@@ -130,17 +130,29 @@ fn read(clipboard: &mut arboard::Clipboard) -> Option<Copied> {
             .then_some(Copied::Content(ClipboardContent::Text(text)));
     }
     let image = clipboard.get_image().ok()?;
-    if image.width * image.height > MAX_PIXELS {
+    if image
+        .width
+        .checked_mul(image.height)
+        .is_none_or(|pixels| pixels > MAX_PIXELS)
+    {
         return None;
     }
-    encode_png(image.width as u32, image.height as u32, &image.bytes)
-        .map(|png| Copied::Content(ClipboardContent::Image { png }))
+    let png = encode_png(image.width as u32, image.height as u32, &image.bytes)?;
+    if png.len() as u64 > legato_proto::MAX_BLOB_LEN {
+        tracing::debug!(
+            "skipping clipboard image ({} bytes exceeds {} byte limit)",
+            png.len(),
+            legato_proto::MAX_BLOB_LEN
+        );
+        return None;
+    }
+    Some(Copied::Content(ClipboardContent::Image { png }))
 }
 
 fn write(clipboard: &mut arboard::Clipboard, content: &Copied) -> anyhow::Result<()> {
     match content {
         Copied::Files(paths) => clipboard.set().file_list(paths)?,
-        Copied::Content(ClipboardContent::Text(text)) => clipboard.set_text(text.clone())?,
+        Copied::Content(ClipboardContent::Text(text)) => clipboard.set_text(text.as_str())?,
         Copied::Content(ClipboardContent::Image { png }) => {
             let (width, height, rgba) = decode_png(png)?;
             clipboard.set_image(arboard::ImageData {
@@ -169,14 +181,23 @@ pub(crate) fn decode_png(png: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let mut reader = decoder.read_info()?;
-    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
-    let info = reader.next_frame(&mut buf)?;
-    buf.truncate(info.buffer_size());
+    let info = reader.info();
+    let pixels = (info.width as u64)
+        .checked_mul(info.height as u64)
+        .filter(|&p| p > 0 && p <= MAX_PIXELS as u64);
+    anyhow::ensure!(pixels.is_some(), "clipboard image exceeds size limit");
+    let size = reader
+        .output_buffer_size()
+        .filter(|&n| n <= MAX_PIXELS * 4)
+        .ok_or_else(|| anyhow::anyhow!("clipboard image buffer exceeds size limit"))?;
+    let mut buf = vec![0; size];
+    let frame = reader.next_frame(&mut buf)?;
+    buf.truncate(frame.buffer_size());
     anyhow::ensure!(
-        info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight,
+        frame.color_type == png::ColorType::Rgba && frame.bit_depth == png::BitDepth::Eight,
         "unsupported image format"
     );
-    Ok((info.width, info.height, buf))
+    Ok((frame.width, frame.height, buf))
 }
 
 #[cfg(test)]
@@ -189,5 +210,40 @@ mod tests {
         let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 11) as u8).collect();
         let png = encode_png(w, h, &rgba).unwrap();
         assert_eq!(decode_png(&png).unwrap(), (w, h, rgba));
+    }
+
+    #[test]
+    fn oversized_png_header_is_rejected_before_allocating() {
+        // Minimal PNG with a 65536x65536 IHDR (would allocate 16 GiB if unchecked).
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&65_536u32.to_be_bytes());
+        ihdr.extend_from_slice(&65_536u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let crc = crc32(&ihdr);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc.to_be_bytes());
+        // Minimal empty IDAT so `read_info` stops at the first IDAT chunk.
+        let idat = b"IDAT";
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(idat);
+        png.extend_from_slice(&crc32(idat).to_be_bytes());
+
+        let err = decode_png(&png).unwrap_err();
+        assert!(err.to_string().contains("size limit"), "got {err:#}");
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
     }
 }

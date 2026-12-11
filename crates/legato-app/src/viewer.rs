@@ -62,6 +62,12 @@ impl shader::Primitive for GpuErrorsPrimitive {
         _viewport: &Viewport,
     ) {
     }
+
+    // Returning `true` keeps this no-op inside Iced's active render pass instead of
+    // splitting every main-window frame into two passes.
+    fn draw(&self, _pipeline: &GpuErrorsPipeline, _pass: &mut wgpu::RenderPass<'_>) -> bool {
+        true
+    }
 }
 
 pub struct GpuErrorsPipeline;
@@ -197,8 +203,14 @@ impl shader::Primitive for Primitive {
             if pipeline.srgb { 1.0 } else { 0.0 },
             0.0,
         ];
-        let bytes: Vec<u8> = uniforms.iter().flat_map(|f| f.to_le_bytes()).collect();
-        queue.write_buffer(&pipeline.uniforms, 0, &bytes);
+        if pipeline.last_uniforms != Some(uniforms) {
+            let mut bytes = [0u8; 16];
+            for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(uniforms) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            queue.write_buffer(&pipeline.uniforms, 0, &bytes);
+            pipeline.last_uniforms = Some(uniforms);
+        }
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -241,6 +253,7 @@ pub struct Pipeline {
     uniforms: wgpu::Buffer,
     /// The target stores linear colour, so the shader must decode sRGB first.
     srgb: bool,
+    last_uniforms: Option<[f32; 4]>,
     textures: Option<Textures>,
     uploaded: Option<ViewerFrame>,
 }
@@ -396,6 +409,7 @@ impl shader::Pipeline for Pipeline {
             sampler,
             uniforms,
             srgb: format.is_srgb(),
+            last_uniforms: None,
             textures: None,
             uploaded: None,
         }

@@ -16,8 +16,8 @@ use legato_core::keymap::{self, usage};
 use legato_core::{LocalInput, Origin};
 use legato_proto::{Button, Point, Scroll};
 use objc2_core_foundation::{
-    CFAbsoluteTimeGetCurrent, CFMachPort, CFRetained, CFRunLoop, CFRunLoopTimer,
-    CFRunLoopTimerContext, CGPoint, kCFRunLoopCommonModes,
+    CFAbsoluteTimeGetCurrent, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource,
+    CFRunLoopSourceContext, CFRunLoopTimer, CFRunLoopTimerContext, CGPoint, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayHideCursor, CGDisplayShowCursor, CGEvent, CGEventField, CGEventMask,
@@ -27,17 +27,23 @@ use objc2_core_graphics::{
 
 use crate::INJECTED_TAG;
 
+/// Distant fire date used to park the on-demand report timer when idle.
+const DISTANT_FUTURE: f64 = 1.0e10;
+
 /// A running capture tap. Stops (and shows the cursor again) when dropped.
 pub struct Capture {
     commands: mpsc::Sender<CaptureCommand>,
-    run_loop: SendRunLoop,
+    wake: SendWake,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-struct SendRunLoop(CFRetained<CFRunLoop>);
-// SAFETY: we only call CFRunLoopStop and CFRunLoopWakeUp on it, which are thread-safe.
-unsafe impl Send for SendRunLoop {}
-unsafe impl Sync for SendRunLoop {}
+struct SendWake {
+    run_loop: CFRetained<CFRunLoop>,
+    source: CFRetained<CFRunLoopSource>,
+}
+// SAFETY: CFRunLoopSourceSignal and CFRunLoopWakeUp are thread-safe.
+unsafe impl Send for SendWake {}
+unsafe impl Sync for SendWake {}
 
 impl Capture {
     /// Starts capturing on its own thread. `sink` receives every controller action (the
@@ -62,7 +68,10 @@ impl Capture {
                     local_input,
                     commands: command_rx,
                     out: Vec::new(),
+                    applying: Vec::new(),
                     port: None,
+                    report_timer: None,
+                    report_timer_armed: false,
                     pin: None,
                     warped_to: None,
                     hidden: false,
@@ -72,9 +81,9 @@ impl Capture {
             })
             .map_err(|_| "could not start the capture thread")?;
         match ready_rx.recv() {
-            Ok(Ok(run_loop)) => Ok(Self {
+            Ok(Ok(wake)) => Ok(Self {
                 commands,
-                run_loop,
+                wake,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -87,7 +96,8 @@ impl Capture {
 
     pub fn send(&self, command: CaptureCommand) {
         if self.commands.send(command).is_ok() {
-            self.run_loop.0.wake_up();
+            self.wake.source.signal();
+            self.wake.run_loop.wake_up();
         }
     }
 }
@@ -107,7 +117,10 @@ struct TapState {
     local_input: Box<dyn FnMut(LocalInput, Origin) + Send>,
     commands: mpsc::Receiver<CaptureCommand>,
     out: Vec<Action>,
+    applying: Vec<Action>,
     port: Option<CFRetained<CFMachPort>>,
+    report_timer: Option<CFRetained<CFRunLoopTimer>>,
+    report_timer_armed: bool,
     /// Where the cursor is held while captured.
     pin: Option<CGPoint>,
     /// Where the cursor was last warped to, until the next motion event: that event's
@@ -122,12 +135,14 @@ impl TapState {
     fn handle(&mut self, event: Event) -> Verdict {
         let verdict = self.controller.handle(Instant::now(), event, &mut self.out);
         self.apply();
+        self.sync_report_timer();
         verdict
     }
 
     fn apply(&mut self) {
-        let actions = std::mem::take(&mut self.out);
-        for action in actions {
+        let mut actions = std::mem::take(&mut self.applying);
+        std::mem::swap(&mut actions, &mut self.out);
+        for action in actions.drain(..) {
             match &action {
                 Action::Capture => {
                     let b = CGDisplayBounds(CGMainDisplayID());
@@ -156,6 +171,23 @@ impl TapState {
                 _ => {}
             }
             (self.sink)(action);
+        }
+        self.applying = actions;
+    }
+
+    /// Arms the 20 ms timer only while a paced pointer report is pending, so an idle
+    /// capture thread has zero periodic wakeups.
+    fn sync_report_timer(&mut self) {
+        let Some(timer) = &self.report_timer else {
+            return;
+        };
+        let waiting = self.controller.report_waiting();
+        if waiting && !self.report_timer_armed {
+            timer.set_next_fire_date(CFAbsoluteTimeGetCurrent() + 0.02);
+            self.report_timer_armed = true;
+        } else if !waiting && self.report_timer_armed {
+            timer.set_next_fire_date(CFAbsoluteTimeGetCurrent() + DISTANT_FUTURE);
+            self.report_timer_armed = false;
         }
     }
 
@@ -194,6 +226,7 @@ impl TapState {
                 CaptureCommand::Stop => return false,
             }
         }
+        self.sync_report_timer();
         true
     }
 
@@ -464,7 +497,7 @@ fn mask(types: &[CGEventType]) -> CGEventMask {
     types.iter().fold(0, |m, t| m | (1u64 << t.0))
 }
 
-fn run(state: TapState, ready: mpsc::Sender<Result<SendRunLoop, &'static str>>) {
+fn run(state: TapState, ready: mpsc::Sender<Result<SendWake, &'static str>>) {
     let state = Box::into_raw(Box::new(state));
     let events = mask(&[
         CGEventType::MouseMoved,
@@ -511,8 +544,29 @@ fn run(state: TapState, ready: mpsc::Sender<Result<SendRunLoop, &'static str>>) 
         let _ = ready.send(Err("could not attach the event tap"));
         return;
     };
-    // Commands (layout changes, yields) are picked up by a short timer, and by every event.
-    let mut context = CFRunLoopTimerContext {
+    // Commands wake the run loop immediately via a version-0 source instead of polling
+    // on a periodic timer.
+    let mut source_context = CFRunLoopSourceContext {
+        version: 0,
+        info: state.cast(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(command_callback),
+    };
+    // SAFETY: the context is copied by CFRunLoopSourceCreate; `state` outlives the source.
+    let Some(command_source) = (unsafe { CFRunLoopSource::new(None, 0, &mut source_context) })
+    else {
+        drop(unsafe { Box::from_raw(state) });
+        let _ = ready.send(Err("could not create the command wakeup source"));
+        return;
+    };
+    // Parked in the distant future until `Controller::report_waiting()` needs a tick.
+    let mut timer_context = CFRunLoopTimerContext {
         version: 0,
         info: state.cast(),
         retain: None,
@@ -523,26 +577,33 @@ fn run(state: TapState, ready: mpsc::Sender<Result<SendRunLoop, &'static str>>) 
     let timer = unsafe {
         CFRunLoopTimer::new(
             None,
-            CFAbsoluteTimeGetCurrent() + 0.02,
-            0.02,
+            CFAbsoluteTimeGetCurrent() + DISTANT_FUTURE,
+            DISTANT_FUTURE,
             0,
             0,
             Some(timer_callback),
-            &mut context,
+            &mut timer_context,
         )
     };
+    // SAFETY: `state` is owned by this thread until `CFRunLoop::run` returns.
+    unsafe { (*state).report_timer = timer.clone() };
     // SAFETY: the mode constant is a valid static CFString.
     let modes = unsafe { kCFRunLoopCommonModes };
     run_loop.add_source(Some(&source), modes);
+    run_loop.add_source(Some(&command_source), modes);
     if let Some(timer) = &timer {
         run_loop.add_timer(Some(timer), modes);
     }
     CGEvent::tap_enable(&port, true);
-    let _ = ready.send(Ok(SendRunLoop(run_loop)));
+    let _ = ready.send(Ok(SendWake {
+        run_loop,
+        source: command_source.clone(),
+    }));
 
     CFRunLoop::run();
 
     CGEvent::tap_enable(&port, false);
+    command_source.invalidate();
     if let Some(timer) = timer {
         timer.invalidate();
     }
@@ -551,20 +612,29 @@ fn run(state: TapState, ready: mpsc::Sender<Result<SendRunLoop, &'static str>>) 
     state.set_hidden(false);
 }
 
-unsafe extern "C-unwind" fn timer_callback(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
+unsafe extern "C-unwind" fn command_callback(info: *mut c_void) {
     // SAFETY: `info` is the TapState, used only on this thread.
     let state = unsafe { &mut *info.cast::<TapState>() };
-    // A pointer report held back to keep pace, now due (see `Controller::tick`).
-    if state.controller.report_waiting() {
-        state.controller.tick(Instant::now(), &mut state.out);
-        state.apply();
-    }
     if !state.drain_commands() {
         state.set_hidden(false);
         if let Some(rl) = CFRunLoop::current() {
             rl.stop();
         }
+        return;
     }
+    state.sync_report_timer();
+}
+
+unsafe extern "C-unwind" fn timer_callback(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
+    // SAFETY: `info` is the TapState, used only on this thread.
+    let state = unsafe { &mut *info.cast::<TapState>() };
+    state.report_timer_armed = false;
+    // A pointer report held back to keep pace, now due (see `Controller::tick`).
+    if state.controller.report_waiting() {
+        state.controller.tick(Instant::now(), &mut state.out);
+        state.apply();
+    }
+    state.sync_report_timer();
 }
 
 unsafe extern "C-unwind" fn tap_callback(

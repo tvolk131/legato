@@ -431,9 +431,13 @@ pub(super) fn copy_nv12(
         .context("NV12 picture is too large")?;
     let mut data = Vec::with_capacity(size);
     for (start, count) in [(0, h), (chroma_at, h / 2)] {
-        for row in 0..count {
-            let at = start + row * stride;
-            data.extend_from_slice(&bytes[at..at + w]);
+        if stride == w {
+            data.extend_from_slice(&bytes[start..start + count * w]);
+        } else {
+            for row in 0..count {
+                let at = start + row * stride;
+                data.extend_from_slice(&bytes[at..at + w]);
+            }
         }
     }
     Ok(Nv12 {
@@ -490,6 +494,17 @@ mod tests {
         bytes[8..12].copy_from_slice(&[5, 6, 7, 8]);
         bytes[32..36].copy_from_slice(&[9, 10, 11, 12]);
         let picture = copy_nv12(&bytes, 4, 2, 8, 4).unwrap();
+        assert_eq!((picture.width, picture.height, picture.stride), (4, 2, 4));
+        assert_eq!(picture.data, (1..=12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn nv12_contiguous_pitch_copies_each_plane_intact() {
+        // pitch == width (4), coded height 4 (extra padded luma rows), visible 4 × 2.
+        let mut bytes = vec![255; 24];
+        bytes[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        bytes[16..20].copy_from_slice(&[9, 10, 11, 12]);
+        let picture = copy_nv12(&bytes, 4, 2, 4, 4).unwrap();
         assert_eq!((picture.width, picture.height, picture.stride), (4, 2, 4));
         assert_eq!(picture.data, (1..=12).collect::<Vec<_>>());
     }

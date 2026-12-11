@@ -281,7 +281,13 @@ static OBSERVER: Mutex<Option<extern "C" fn()>> = Mutex::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("Tokio runtime"))
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("legato-engine")
+            .build()
+            .expect("Tokio runtime")
+    })
 }
 
 /// Locks, ignoring poisoning: one panicked call must not take the app down with it.
@@ -308,9 +314,8 @@ fn encoded(value: &impl Serialize) -> *mut c_char {
 fn name_of(engine: &Engine, id: &EndpointId) -> String {
     engine
         .net()
-        .paired_peers()
-        .into_iter()
-        .find(|p| p.id == *id)
+        .store()
+        .peer(id)
         .map(|p| p.name)
         .unwrap_or_else(|| id.fmt_short().to_string())
 }
@@ -359,7 +364,7 @@ fn format_path(path: Option<(legato_net::PathKind, std::time::Duration)>) -> Opt
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn on_status(engine: &Engine, state: &Shared, status: Status) {
+fn on_status(engine: &Engine, state: &Shared, status: Status) -> bool {
     if let Some(text) = legato_engine::describe(&status, |id| name_of(engine, id)) {
         tracing::info!("{text}");
     }
@@ -440,9 +445,12 @@ fn on_status(engine: &Engine, state: &Shared, status: Status) {
                 }
             }
         }
-        // Viewer windows are Windows-only, and screens arrive through `known_screens`.
-        Status::PeerScreens { .. } | Status::Extended { .. } | Status::ExtendEnded { .. } => {}
+        // Screens arrive through `known_screens`, so arrangement still needs a refresh.
+        Status::PeerScreens { .. } => {}
+        // Viewer windows are Windows-only; no snapshot field depends on these.
+        Status::Extended { .. } | Status::ExtendEnded { .. } => return false,
     }
+    true
 }
 
 /// Starts or stops accepting pairing requests from other devices.
@@ -532,13 +540,17 @@ fn start() -> bool {
     tasks.push(runtime().spawn(async move {
         loop {
             match statuses.recv().await {
-                Ok(status) => on_status(&e, &s, status),
+                Ok(status) => {
+                    if on_status(&e, &s, status) {
+                        changed();
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!("skipped {n} status updates");
+                    changed();
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
-            changed();
         }
     }));
 
@@ -561,6 +573,7 @@ fn start() -> bool {
             Ok(mut events) => {
                 while let Some(event) = events.next().await {
                     let mut state = lock(&s);
+                    let visible = state.listening.is_some();
                     match event {
                         NearbyEvent::Found(peer) => {
                             state.nearby.insert(peer.id, peer);
@@ -570,7 +583,11 @@ fn start() -> bool {
                         }
                     }
                     drop(state);
-                    changed();
+                    // Keep `state.nearby` warm, but only push JSON snapshots while the
+                    // Add a device sheet is open (re-opening triggers a snapshot via command).
+                    if visible {
+                        changed();
+                    }
                 }
             }
             Err(e) => {
@@ -609,7 +626,18 @@ pub extern "C" fn legato_set_observer(observer: Option<extern "C" fn()>) {
 fn editor(engine: &Engine, state: &State) -> Editor {
     let peers = engine.net().paired_peers();
     let known = engine.known_screens();
-    let peers: Vec<_> = peers
+    let config = engine.config();
+    editor_with(engine, state, &peers, &known, &config)
+}
+
+fn editor_with(
+    engine: &Engine,
+    state: &State,
+    paired: &[legato_net::PairedPeer],
+    known: &HashMap<EndpointId, legato_proto::Screens>,
+    config: &Config,
+) -> Editor {
+    let peers: Vec<_> = paired
         .iter()
         .filter_map(|p| {
             Some(EditorPeer {
@@ -620,7 +648,7 @@ fn editor(engine: &Engine, state: &State) -> Editor {
             })
         })
         .collect();
-    Editor::new(&engine.screen_updates().borrow(), &peers, &engine.config())
+    Editor::new(&engine.screen_updates().borrow(), &peers, config)
 }
 
 fn settings(config: &Config) -> Settings {
@@ -653,7 +681,8 @@ fn settings(config: &Config) -> Settings {
 fn snapshot(engine: &Engine, state: &State) -> Snapshot {
     let paired = engine.net().paired_peers();
     let known = engine.known_screens();
-    let editor = editor(engine, state);
+    let config = engine.config();
+    let editor = editor_with(engine, state, &paired, &known, &config);
     let mut problems = editor.problems;
     for p in &paired {
         if known.get(&p.id).is_none_or(|s| s.displays.is_empty()) {
@@ -686,7 +715,7 @@ fn snapshot(engine: &Engine, state: &State) -> Snapshot {
         name: engine.net().config().name.clone(),
         state_dir: engine.dir().to_string_lossy().into_owned(),
         sharing: engine.is_sharing(),
-        settings: settings(&engine.config()),
+        settings: settings(&config),
         paired: paired
             .iter()
             .map(|p| Device {

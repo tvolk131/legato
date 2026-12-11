@@ -131,8 +131,9 @@ fn init_logging(verbose: u8) {
         1 => "debug",
         _ => "trace",
     };
-    let default =
-        format!("error,legato={ours},legato_net={ours},legato_macos={ours},legato_windows={ours}");
+    let default = format!(
+        "error,legato={ours},legato_engine={ours},legato_net={ours},legato_macos={ours},legato_windows={ours}"
+    );
     let filter = tracing_subscriber::EnvFilter::try_from_env("LEGATO_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     tracing_subscriber::fmt()

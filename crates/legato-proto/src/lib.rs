@@ -469,8 +469,14 @@ pub fn decode_frame<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T,
     Ok(postcard::from_bytes(payload)?)
 }
 
+/// Encodes a datagram into a stack buffer, returning the written slice.
+pub fn encode_datagram_into<'a>(msg: &Datagram, buf: &'a mut [u8; 32]) -> &'a [u8] {
+    postcard::to_slice(msg, buf).expect("a 32-byte buffer always fits a Datagram")
+}
+
 pub fn encode_datagram(msg: &Datagram) -> Vec<u8> {
-    postcard::to_stdvec(msg).expect("serializing to a Vec cannot fail")
+    let mut buf = [0u8; 32];
+    encode_datagram_into(msg, &mut buf).to_vec()
 }
 
 pub fn decode_datagram(bytes: &[u8]) -> Result<Datagram, DecodeError> {
@@ -649,17 +655,26 @@ mod tests {
 
     #[test]
     fn motion_datagram_is_small() {
-        let d = Datagram::Motion {
-            seq: u32::MAX,
-            pos: Point::new(-3840.25, 2159.75),
-        };
-        let bytes = encode_datagram(&d);
-        assert!(
-            bytes.len() <= 24,
-            "motion datagram is {} bytes",
-            bytes.len()
-        );
-        assert_eq!(decode_datagram(&bytes).unwrap(), d);
+        for d in [
+            Datagram::Motion {
+                seq: u32::MAX,
+                pos: Point::new(-3840.25, 2159.75),
+            },
+            Datagram::Pointer {
+                seq: u32::MAX,
+                pos: Point::new(-3840.25, 2159.75),
+            },
+        ] {
+            let mut buf = [0u8; 32];
+            let encoded = encode_datagram_into(&d, &mut buf);
+            assert!(
+                encoded.len() <= 24,
+                "datagram is {} bytes (must fit in 32-byte stack buffer)",
+                encoded.len()
+            );
+            assert_eq!(decode_datagram(encoded).unwrap(), d);
+            assert_eq!(encode_datagram(&d), encoded);
+        }
     }
 
     #[test]

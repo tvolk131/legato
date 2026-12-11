@@ -157,6 +157,18 @@ impl Policy {
         None
     }
 
+    /// When [`Self::on_tick`] will next have something to do, or `None` if nothing is
+    /// pending (the encoder thread can sleep until a new picture arrives).
+    pub fn next_tick(&self, now: Instant) -> Option<Instant> {
+        if self.moving {
+            return Some(self.last_movement.map_or(now, |t| t + SETTLE));
+        }
+        if self.pending {
+            return Some(self.last_sharp.map_or(now, |t| t + self.sharp_interval));
+        }
+        self.touch_up_at
+    }
+
     /// The picture a decision was for couldn't be sent (the network is backed up). A
     /// sharp one is retried on a later tick, so the viewer isn't left with a stale
     /// picture when the screen goes still; a moving one is sharpened later anyway.
@@ -352,6 +364,37 @@ mod tests {
         assert_eq!(p.on_frame(t0, 1.0), encode(SHARP, true));
         assert_eq!(p.on_frame(t0 + ms(1), 1.0), encode(SHARP, false));
         assert_eq!(p.on_tick(t0 + ms(500)), None);
+        assert_eq!(p.next_tick(t0 + ms(500)), None);
         assert_eq!(p.keyframe_now(SHARP), Some(encode(SHARP, true)));
+    }
+
+    #[test]
+    fn next_tick_is_none_when_idle_and_exact_when_work_is_pending() {
+        let t0 = Instant::now();
+        let mut p = Policy::adaptive(60);
+        assert_eq!(p.next_tick(t0), None, "idle before any frames");
+        assert_eq!(p.on_frame(t0, 0.001), encode(SHARP, true));
+        assert_eq!(p.next_tick(t0), None, "idle after sharp frame");
+        assert_eq!(p.on_frame(t0 + ms(5), 0.001), Decision::Wait);
+        assert_eq!(
+            p.next_tick(t0 + ms(5)),
+            Some(t0 + Duration::from_secs_f64(1.0 / 60.0)),
+            "wakes when sharp interval elapses"
+        );
+        // Sustained motion wakes at last_movement + SETTLE, then TOUCH_UP, then idle.
+        p.on_frame(t0 + ms(20), 0.5);
+        p.on_frame(t0 + ms(30), 0.5);
+        assert_eq!(p.next_tick(t0 + ms(30)), Some(t0 + ms(30) + SETTLE));
+        let settled = t0 + ms(30) + SETTLE;
+        assert_eq!(
+            p.on_tick(settled),
+            Some(Decision::Sharpen { keyframe: false })
+        );
+        assert_eq!(p.next_tick(settled), Some(settled + TOUCH_UP));
+        assert_eq!(
+            p.on_tick(settled + TOUCH_UP),
+            Some(Decision::Sharpen { keyframe: false })
+        );
+        assert_eq!(p.next_tick(settled + TOUCH_UP), None, "idle after touch-up");
     }
 }
