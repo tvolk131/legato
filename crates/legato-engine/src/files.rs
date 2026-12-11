@@ -23,6 +23,9 @@ const FILE_BUFFER_SIZE: usize = 256 * 1024;
 /// How many file streams a batch pipelines concurrently so small-file folders are
 /// not stalled on one save-ACK round trip per file.
 pub(crate) const MAX_CONCURRENT_SENDS: usize = 4;
+/// On sharing startup, keep recently touched clipboard cache batches so a fast reconnect
+/// never races with an in-flight batch.
+const STALE_CLIPBOARD_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// A finished batch of received files.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +192,8 @@ pub(crate) struct Inbox {
     batches: HashMap<(EndpointId, u64), Batch>,
     downloads: PathBuf,
     clipboard: PathBuf,
+    /// Last completed clipboard batch directory, removed only once a newer batch replaces it.
+    last_clipboard_dir: Option<PathBuf>,
     done: mpsc::UnboundedSender<Completion>,
     generation: u64,
     cancelled: VecDeque<(EndpointId, u64)>,
@@ -208,7 +213,9 @@ impl Inbox {
         let clipboard = std::env::temp_dir().join("legato-clipboard");
         let startup_root = clipboard.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || prune_stale_clipboard_dirs(&startup_root));
+            handle.spawn_blocking(move || {
+                prune_stale_clipboard_dirs(&startup_root, STALE_CLIPBOARD_AGE)
+            });
         }
         Self::with_roots(downloads_dir(), clipboard)
     }
@@ -223,6 +230,7 @@ impl Inbox {
                 batches: HashMap::new(),
                 downloads,
                 clipboard,
+                last_clipboard_dir: None,
                 done,
                 generation: 0,
                 cancelled: VecDeque::new(),
@@ -346,20 +354,17 @@ impl Inbox {
         let mut paths = self.batches.remove(&key)?.roots;
         paths.sort();
         if info.header.purpose == FilePurpose::Clipboard {
-            let keep: HashSet<PathBuf> =
-                std::iter::once(self.clipboard_batch_dir(info.from, info.header.batch))
-                    .chain(
-                        self.batches
-                            .iter()
-                            .filter(|(_, b)| b.purpose == Some(FilePurpose::Clipboard))
-                            .map(|(&(peer, batch), _)| self.clipboard_batch_dir(peer, batch)),
-                    )
-                    .collect();
-            let root = self.clipboard.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || prune_clipboard_dirs(&root, &keep));
-            } else {
-                prune_clipboard_dirs(&root, &keep);
+            let current = self.clipboard_batch_dir(info.from, info.header.batch);
+            if let Some(previous) = self.last_clipboard_dir.replace(current.clone())
+                && previous != current
+            {
+                let clipboard_root = self.clipboard.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle
+                        .spawn_blocking(move || remove_clipboard_batch(&clipboard_root, &previous));
+                } else {
+                    remove_clipboard_batch(&clipboard_root, &previous);
+                }
             }
         }
         Some(Received {
@@ -377,43 +382,31 @@ impl Inbox {
     }
 }
 
-/// Removes finished/stale clipboard batch directories under `root`, preserving `keep`.
-fn prune_clipboard_dirs(root: &Path, keep: &HashSet<PathBuf>) {
+/// Removes one known-finished clipboard batch directory and its parent peer dir if empty.
+fn remove_clipboard_batch(root: &Path, batch_dir: &Path) {
+    let _ = fs::remove_dir_all(batch_dir);
+    if let Some(peer_dir) = batch_dir.parent()
+        && peer_dir != root
+    {
+        let _ = fs::remove_dir(peer_dir);
+    }
+}
+
+/// On startup, remove leftover clipboard batch directories older than `max_age`, always
+/// keeping the single most recently modified batch (in case it is still on the clipboard).
+fn prune_stale_clipboard_dirs(root: &Path, max_age: std::time::Duration) {
     let Ok(peers) = fs::read_dir(root) else {
         return;
     };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(max_age)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut entries = Vec::new();
     for peer_entry in peers.flatten() {
         let peer_dir = peer_entry.path();
         if !peer_dir.is_dir() {
             continue;
         }
-        let Ok(batches) = fs::read_dir(&peer_dir) else {
-            continue;
-        };
-        let mut remaining = false;
-        for batch_entry in batches.flatten() {
-            let batch_dir = batch_entry.path();
-            if keep.contains(&batch_dir) {
-                remaining = true;
-            } else {
-                let _ = fs::remove_dir_all(&batch_dir);
-            }
-        }
-        if !remaining {
-            let _ = fs::remove_dir(&peer_dir);
-        }
-    }
-}
-
-/// On startup, keep at most the single most recently modified clipboard batch directory
-/// (in case the user still has it on their clipboard) and remove older leftover batches.
-fn prune_stale_clipboard_dirs(root: &Path) {
-    let Ok(peers) = fs::read_dir(root) else {
-        return;
-    };
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for peer_entry in peers.flatten() {
-        let peer_dir = peer_entry.path();
         let Ok(batches) = fs::read_dir(&peer_dir) else {
             continue;
         };
@@ -423,13 +416,19 @@ fn prune_stale_clipboard_dirs(root: &Path) {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
-                newest = Some((modified, batch_dir));
-            }
+            entries.push((modified, batch_dir));
         }
     }
-    let keep: HashSet<PathBuf> = newest.into_iter().map(|(_, p)| p).collect();
-    prune_clipboard_dirs(root, &keep);
+    let newest = entries
+        .iter()
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path.clone());
+    for (modified, batch_dir) in entries {
+        if newest.as_ref() == Some(&batch_dir) || modified >= cutoff {
+            continue;
+        }
+        remove_clipboard_batch(root, &batch_dir);
+    }
 }
 
 async fn save(
@@ -701,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_clipboard_dirs_removes_stale_batches_and_keeps_active() {
+    fn remove_clipboard_batch_deletes_only_the_specified_batch_and_empty_parent() {
         let root = tempfile::tempdir().unwrap();
         let old = root.path().join("peer-a").join("1");
         let kept = root.path().join("peer-a").join("2");
@@ -713,12 +712,25 @@ mod tests {
         fs::write(kept.join("fresh.txt"), "new").unwrap();
         fs::write(other_peer.join("old.txt"), "bye").unwrap();
 
-        let keep = HashSet::from([kept.clone()]);
-        prune_clipboard_dirs(root.path(), &keep);
-
+        remove_clipboard_batch(root.path(), &old);
         assert!(!old.exists());
         assert!(kept.join("fresh.txt").exists());
+        assert!(other_peer.join("old.txt").exists());
+
+        remove_clipboard_batch(root.path(), &other_peer);
         assert!(!root.path().join("peer-b").exists());
+        assert!(kept.join("fresh.txt").exists());
+    }
+
+    #[test]
+    fn startup_prune_keeps_recent_batches() {
+        let root = tempfile::tempdir().unwrap();
+        let recent = root.path().join("peer-a").join("1");
+        fs::create_dir_all(&recent).unwrap();
+        fs::write(recent.join("in-flight.txt"), "live").unwrap();
+
+        prune_stale_clipboard_dirs(root.path(), STALE_CLIPBOARD_AGE);
+        assert!(recent.join("in-flight.txt").exists());
     }
 }
 

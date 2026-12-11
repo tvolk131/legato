@@ -283,7 +283,6 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
             .enable_all()
             .thread_name("legato-engine")
             .build()
@@ -1066,9 +1065,7 @@ pub unsafe extern "C" fn legato_command(input: *const c_char) -> *mut c_char {
     };
     let result = catch_unwind(AssertUnwindSafe(run))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error; see the log for details")));
-    if result.is_ok() {
-        changed();
-    }
+    changed();
     encoded(&match result {
         Ok(()) => Reply {
             ok: true,

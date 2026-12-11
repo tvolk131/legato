@@ -655,17 +655,26 @@ mod tests {
 
     #[test]
     fn motion_datagram_is_small() {
-        let d = Datagram::Motion {
-            seq: u32::MAX,
-            pos: Point::new(-3840.25, 2159.75),
-        };
-        let bytes = encode_datagram(&d);
-        assert!(
-            bytes.len() <= 24,
-            "motion datagram is {} bytes",
-            bytes.len()
-        );
-        assert_eq!(decode_datagram(&bytes).unwrap(), d);
+        for d in [
+            Datagram::Motion {
+                seq: u32::MAX,
+                pos: Point::new(-3840.25, 2159.75),
+            },
+            Datagram::Pointer {
+                seq: u32::MAX,
+                pos: Point::new(-3840.25, 2159.75),
+            },
+        ] {
+            let mut buf = [0u8; 32];
+            let encoded = encode_datagram_into(&d, &mut buf);
+            assert!(
+                encoded.len() <= 24,
+                "datagram is {} bytes (must fit in 32-byte stack buffer)",
+                encoded.len()
+            );
+            assert_eq!(decode_datagram(encoded).unwrap(), d);
+            assert_eq!(encode_datagram(&d), encoded);
+        }
     }
 
     #[test]

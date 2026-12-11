@@ -137,9 +137,16 @@ fn read(clipboard: &mut arboard::Clipboard) -> Option<Copied> {
     {
         return None;
     }
-    encode_png(image.width as u32, image.height as u32, &image.bytes)
-        .filter(|png| png.len() as u64 <= legato_proto::MAX_BLOB_LEN)
-        .map(|png| Copied::Content(ClipboardContent::Image { png }))
+    let png = encode_png(image.width as u32, image.height as u32, &image.bytes)?;
+    if png.len() as u64 > legato_proto::MAX_BLOB_LEN {
+        tracing::debug!(
+            "skipping clipboard image ({} bytes exceeds {} byte limit)",
+            png.len(),
+            legato_proto::MAX_BLOB_LEN
+        );
+        return None;
+    }
+    Some(Copied::Content(ClipboardContent::Image { png }))
 }
 
 fn write(clipboard: &mut arboard::Clipboard, content: &Copied) -> anyhow::Result<()> {

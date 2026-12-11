@@ -360,13 +360,7 @@ impl Session {
                     if n == 0 {
                         bail!("file changed while sending ({sent} of {size} bytes)");
                     }
-                    match timeout(FILE_STALL_TIMEOUT, send.write_all(&buf[..n])).await {
-                        Ok(res) => res?,
-                        Err(_) => {
-                            let _ = send.reset(1u32.into());
-                            bail!("timed out sending file");
-                        }
-                    }
+                    send.write_all(&buf[..n]).await?;
                     sent += n as u64;
                 }
             }

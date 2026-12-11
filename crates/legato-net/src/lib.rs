@@ -180,10 +180,10 @@ impl Net {
             // of stale coordinates under congestion.
             .datagram_send_buffer_size(8 * 1024)
             .datagram_receive_buffer_size(Some(8 * 1024))
-            // Bound peer-initiated stream concurrency and aggregate receive memory.
+            // Bound peer-initiated stream concurrency without capping the shared
+            // connection receive window (so bulk streams can never starve Control).
             .max_concurrent_bidi_streams(VarInt::from_u32(32))
             .max_concurrent_uni_streams(VarInt::from_u32(32))
-            .receive_window(VarInt::from_u32(16 * 1024 * 1024))
             .build();
         let mut builder = if config.relays {
             Endpoint::builder(presets::N0)

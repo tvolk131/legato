@@ -33,7 +33,6 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
             .enable_all()
             .thread_name("legato-engine")
             .build()
@@ -1103,16 +1102,13 @@ impl App {
                 Subscription::none()
             },
             window::close_events().map(Message::WindowClosed),
-            if self.window.is_some() {
-                iced::event::listen_with(|event, _, _| match event {
-                    iced::Event::Window(window::Event::FileDropped(path)) => {
-                        Some(Message::FileDropped(path))
-                    }
-                    _ => None,
-                })
-            } else {
-                Subscription::none()
-            },
+            // Keep FileDropped active for both the main window and the viewer window.
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    Some(Message::FileDropped(path))
+                }
+                _ => None,
+            }),
             if self.viewer.is_some() {
                 iced::event::listen_with(|event, _, window| match event {
                     iced::Event::Window(window::Event::Opened { position, size }) => {
