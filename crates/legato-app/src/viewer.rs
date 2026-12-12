@@ -1,9 +1,6 @@
 //! The window showing a Mac's extra display (virtual monitor mode): the decoded NV12
 //! pictures are uploaded as two textures and converted to RGB on the GPU.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
 use iced::wgpu;
 use iced::widget::shader::{self, Viewport};
 use iced::{Rectangle, mouse};
@@ -13,21 +10,6 @@ use legato_engine::ViewerFrame;
 /// window is drawn, so a new picture needs only that window repainted (see
 /// [`crate::platform::repaint_on_new_pictures`]), not an update of the whole app.
 pub type Source = tokio::sync::watch::Receiver<Option<ViewerFrame>>;
-
-/// How long the latest picture took from decoded to uploaded for drawing, and the worst
-/// since [`take_worst_display_latency`], in microseconds.
-static DISPLAY_US: AtomicU64 = AtomicU64::new(0);
-static DISPLAY_MAX_US: AtomicU64 = AtomicU64::new(0);
-
-/// How long the latest picture took from being decoded to being drawn.
-pub fn display_latency() -> Duration {
-    Duration::from_micros(DISPLAY_US.load(Ordering::Relaxed))
-}
-
-/// The worst of that since the last call.
-pub fn take_worst_display_latency() -> Duration {
-    Duration::from_micros(DISPLAY_MAX_US.swap(0, Ordering::Relaxed))
-}
 
 /// Logs GPU errors instead of crashing on them. wgpu treats an error nobody asked to
 /// handle as fatal, and iced doesn't ask; but some are recoverable, like a window's
@@ -194,9 +176,7 @@ impl shader::Primitive for Primitive {
             upload(queue, &textures.y, frame.y(), frame.stride, w, h);
             upload(queue, &textures.uv, frame.uv(), frame.stride, w / 2, h / 2);
             pipeline.uploaded = std::sync::Arc::downgrade(picture);
-            let us = picture.decoded_at.elapsed().as_micros() as u64;
-            DISPLAY_US.store(us, Ordering::Relaxed);
-            DISPLAY_MAX_US.fetch_max(us, Ordering::Relaxed);
+            picture.uploads.record(picture.decoded_at.elapsed());
         }
         // Letterbox: the render pass's viewport is the widget's bounds, so scale the quad.
         let picture = legato_core::controller::fit_picture(
@@ -485,10 +465,12 @@ mod tests {
     use super::*;
     use iced::widget::shader::Program;
     use legato_proto::CursorShape as C;
+    use std::time::Duration;
 
     #[test]
     fn remote_cursor_only_applies_over_the_live_letterboxed_picture() {
         let frame = std::sync::Arc::new(legato_engine::Picture {
+            uploads: Default::default(),
             nv12: legato_screen::Nv12 {
                 width: 1920,
                 height: 1080,

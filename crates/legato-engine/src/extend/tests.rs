@@ -17,6 +17,7 @@ fn ms(n: u64) -> Duration {
 
 fn picture(width: u32) -> Picture {
     Picture {
+        uploads: Default::default(),
         nv12: legato_screen::Nv12 {
             width,
             height: 2,
@@ -59,12 +60,12 @@ impl Outputs {
     }
 }
 
-fn decoded(mac: u64, skipped: u16) -> Decoded {
+fn decoded(mac: u64, queue: u64) -> Decoded {
     Decoded {
-        bytes: 125_000,
+        outputs: 1,
         mac: ms(mac),
         decode: ms(3),
-        skipped,
+        queue: ms(queue),
     }
 }
 
@@ -105,9 +106,12 @@ fn stats_cover_every_track() {
     let outputs = Outputs::new();
     let view = outputs.viewer(1);
     let showing = &view.showing;
+    showing.received(125_000, 0);
     showing.show(SHARP, ms(10), picture(3840));
     assert!(!showing.record(decoded(20, 0), ms(1), false));
+    showing.received(125_000, 2);
     showing.show(MOVING, ms(20), picture(1920));
+    showing.uploads.record(ms(4));
     showing.inner.lock().unwrap().since = Instant::now() - Duration::from_secs(1);
     assert!(showing.record(decoded(8, 2), ms(1), false));
     let stats = outputs.stats.borrow().unwrap();
@@ -116,7 +120,24 @@ fn stats_cover_every_track() {
     assert_eq!(stats.mac, ms(14));
     assert_eq!(stats.mac_max, ms(20));
     assert_eq!(stats.skipped, 2);
+    assert_eq!(
+        (
+            stats.received,
+            stats.decoded,
+            stats.published,
+            stats.uploaded
+        ),
+        (2, 2, 2, 1)
+    );
+    assert_eq!((stats.queue, stats.queue_max), (ms(1), ms(2)));
+    assert_eq!((stats.upload, stats.upload_max), (ms(4), ms(4)));
+    assert!((stats.fps - 1.0).abs() < 0.1);
     assert!((stats.megabits_per_second - 2.0).abs() < 0.1);
+    assert!(!showing.show(SHARP, ms(15), picture(3840)));
+    publish_stats(showing);
+    let next = outputs.stats.borrow().unwrap();
+    assert_eq!((next.stale, next.published, next.uploaded), (1, 0, 0));
+    assert_eq!((next.fps, next.upload_max), (0.0, Duration::ZERO));
 }
 
 #[tokio::test]

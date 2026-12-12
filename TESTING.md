@@ -186,6 +186,12 @@ by the UI snapshot renderer.
 - After a deliberate UI change, run `LEGATO_UPDATE_SNAPSHOTS=1 cargo test -p legato-app` and review the new images in the pull request.
 - The viewer's video picture is drawn by a GPU shader, which tiny-skia can't draw, so it isn't in a golden.
 
+For the F10 overlay, compare sustained scrolling with a still screen and then
+alternate sharp/moving tracks. Check the per-window counts, queue and upload
+delays, and per-track `Video stage delay` logs on both machines. Compare a direct
+link with a constrained link. Close and reopen the viewer and verify old uploads
+do not contribute to the new viewer. Do not equate texture uploads with presents.
+
 ### Virtual-display cursor shapes
 
 Protocol 13 carries cursor shapes separately from video and motion. Update both machines

@@ -56,8 +56,20 @@ In the Windows viewer, **F10** toggles stream statistics and **F11** toggles ful
 screen. Save an F10 screenshot together with the decoder backend and timing log
 lines. Decode time includes GPU waiting and NV12 readback/copy; the GPU-wait field
 alone cannot identify a transfer bottleneck. The network component is estimated
-from half the round trip. Use sustained motion to assess throughput; a still
-screen's low frame rate is not a throughput measurement.
+from half the round trip. Queue time runs from receipt of the complete frame
+through the start of decoding, including waits for space. Upload time runs from
+decode completion through submission of the texture writes. FPS counts uploads,
+not GPU presentation. The total is a stage estimate, not motion-to-photon latency.
+Use sustained motion to assess throughput; a still screen's low frame rate is not
+a throughput measurement.
+
+F10 counts received frames, decoder outputs, pictures published to the viewer,
+uploads, stale pictures rejected by timestamp, and Mac skips in each reporting
+window. Stages can cross a window boundary. The gap measures publication, not
+presentation. Compare the Mac capture/encode counts with `Video stage delay`
+logs (per-track p50/p95/p99 in microseconds, up to 5 seconds or 1024 samples).
+Mac open/write measures handing data to the connection, not acknowledgement;
+it is reported separately rather than added to the F10 estimate.
 
 The app attempts one automatic restart after a main-thread crash, suppressing
 another restart within a minute. Preserve both logs when investigating a crash.

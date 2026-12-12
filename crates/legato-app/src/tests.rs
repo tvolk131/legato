@@ -917,6 +917,15 @@ fn sample_stats() -> legato_engine::ViewerStats {
         width: 3840,
         height: 2160,
         fps: 59.6,
+        received: 32,
+        decoded: 32,
+        published: 31,
+        uploaded: 30,
+        stale: 1,
+        queue: Duration::from_millis(2),
+        queue_max: Duration::from_millis(8),
+        upload: Duration::from_millis(3),
+        upload_max: Duration::from_millis(6),
         megabits_per_second: 24.13,
         mac: Duration::from_millis(18),
         network: Duration::from_micros(1200),
@@ -933,15 +942,12 @@ fn sample_stats() -> legato_engine::ViewerStats {
 #[test]
 fn stats_add_up_the_delay_stage_by_stage() {
     assert_eq!(
-        crate::view::stats_text(
-            &sample_stats(),
-            Duration::from_millis(3),
-            Duration::from_millis(6)
-        ),
+        crate::view::stats_text(&sample_stats()),
         [
-            "3840×2160 · 60 fps · 24.1 Mbit/s · direct",
-            "29 ms behind: Mac 18 · network 1 · decode 7 · display 3",
-            "Worst: Mac 31 · decode 12 · display 6 · longest gap 48 ms · 2 skipped",
+            "3840×2160 · 60 fps uploaded · 24.1 Mbit/s · direct",
+            "Est. 31 ms: Mac 18 · network 1 · queue 2 · decode 7 · upload 3",
+            "Worst (ms): Mac 31 · queue 8 · decode 12 · upload 6 · gap 48",
+            "32 received · 32 decoded · 31 published · 30 uploaded · 1 stale · 2 skipped",
         ]
     );
     let moving = legato_engine::ViewerStats {
@@ -951,18 +957,14 @@ fn stats_add_up_the_delay_stage_by_stage() {
         ..sample_stats()
     };
     assert_eq!(
-        crate::view::stats_text(&moving, Duration::ZERO, Duration::ZERO)[0],
-        "1920×1080 while moving · 60 fps · 24.1 Mbit/s · direct"
+        crate::view::stats_text(&moving)[0],
+        "1920×1080 while moving · 60 fps uploaded · 24.1 Mbit/s · direct"
     );
 }
 
 #[test]
 fn the_stats_panel_sits_in_the_corner() {
-    let lines = crate::view::stats_text(
-        &sample_stats(),
-        Duration::from_millis(3),
-        Duration::from_millis(6),
-    );
+    let lines = crate::view::stats_text(&sample_stats());
     let mut ui = sized_simulator(
         (1000.0, 220.0),
         iced::widget::container(crate::view::stats_panel(lines))
@@ -974,7 +976,10 @@ fn the_stats_panel_sits_in_the_corner() {
             }),
     );
     snapshot(&mut ui, "viewer-stats");
-    assert!(ui.find("3840×2160 · 60 fps · 24.1 Mbit/s · direct").is_ok());
+    assert!(
+        ui.find("3840×2160 · 60 fps uploaded · 24.1 Mbit/s · direct")
+            .is_ok()
+    );
 }
 
 fn with_display_options(placement: legato_engine::config::Placement) -> Model {
@@ -1237,6 +1242,7 @@ fn gpu_renders_the_dialogs_and_the_viewer() {
     let mut data = vec![102u8; (w * h) as usize];
     data.extend(std::iter::repeat_n([81u8, 215u8], (w * h / 4) as usize).flatten());
     let frame = std::sync::Arc::new(legato_engine::Picture {
+        uploads: Default::default(),
         nv12: legato_screen::Nv12 {
             width: w,
             height: h,

@@ -12,11 +12,15 @@ use std::time::{Duration, Instant};
 use legato_proto::{CursorShape, Rect};
 use tokio::sync::watch;
 
+mod timing;
+pub use timing::Uploads;
+
 /// A picture from the Mac's extra display, ready to draw.
 pub type ViewerFrame = Arc<Picture>;
 
 #[derive(Debug)]
 pub struct Picture {
+    pub uploads: Uploads,
     pub nv12: legato_screen::Nv12,
     /// When decoding finished, so the viewer can tell how long it took to show.
     pub decoded_at: Instant,
@@ -32,16 +36,25 @@ pub struct ViewerStats {
     pub width: u32,
     pub height: u32,
     pub fps: f32,
+    pub received: u32,
+    pub decoded: u32,
+    pub published: u32,
+    pub uploaded: u32,
+    pub stale: u32,
     pub megabits_per_second: f32,
     /// Capture, encoding and queueing on the Mac.
     pub mac: Duration,
     /// Half the round trip.
     pub network: Duration,
+    pub queue: Duration,
+    pub upload: Duration,
     pub decode: Duration,
     pub relayed: bool,
     /// The worst frames: what stutters.
     pub mac_max: Duration,
     pub decode_max: Duration,
+    pub queue_max: Duration,
+    pub upload_max: Duration,
     /// The longest wait between pictures while they were coming (pauses of more than a
     /// quarter of a second are the screen standing still, not a stutter).
     pub longest_gap: Duration,
@@ -62,8 +75,14 @@ const STILL: Duration = Duration::from_millis(250);
 #[derive(Debug, Default)]
 struct Totals {
     frames: u32,
+    received: u32,
+    decoded: u32,
+    published: u32,
+    stale: u32,
     bytes: u64,
     mac: Duration,
+    queue: Duration,
+    queue_max: Duration,
     decode: Duration,
     mac_max: Duration,
     decode_max: Duration,
@@ -74,18 +93,18 @@ struct Totals {
 /// A frame from the Mac, decoded, for the stats.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Decoded {
-    pub(crate) bytes: usize,
+    pub(crate) outputs: u32,
+    pub(crate) queue: Duration,
     /// How long it spent on the Mac.
     pub(crate) mac: Duration,
     pub(crate) decode: Duration,
-    /// Pictures the Mac skipped or dropped just before it.
-    pub(crate) skipped: u16,
 }
 
 /// The pictures of the display being shown, from all of its tracks: the newest is shown,
 /// and the stats cover them all.
 #[derive(Debug)]
 pub(crate) struct Showing {
+    uploads: Uploads,
     inner: Mutex<ShowingInner>,
     frames: watch::Sender<Option<ViewerFrame>>,
     stats: watch::Sender<Option<ViewerStats>>,
@@ -112,6 +131,7 @@ impl Showing {
         cursor: watch::Sender<CursorShape>,
     ) -> Self {
         Self {
+            uploads: Uploads::default(),
             inner: Mutex::new(ShowingInner {
                 newest: None,
                 size: (0, 0),
@@ -131,9 +151,14 @@ impl Showing {
     /// one there. Returns whether it was.
     pub(crate) fn show(&self, track: u8, pts: Duration, picture: Picture) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if inner.closed || inner.newest.is_some_and(|(newest, _)| pts <= newest) {
+        if inner.closed {
             return false;
         }
+        if inner.newest.is_some_and(|(newest, _)| pts <= newest) {
+            inner.totals.stale += 1;
+            return false;
+        }
+        inner.totals.published += 1;
         inner.newest = Some((pts, track));
         inner.size = (picture.nv12.width, picture.nv12.height);
         let at = picture.decoded_at;
@@ -148,6 +173,14 @@ impl Showing {
         true
     }
 
+    fn received(&self, bytes: usize, skipped: u16) {
+        let mut inner = self.inner.lock().unwrap();
+        let totals = &mut inner.totals;
+        totals.received += 1;
+        totals.bytes += bytes as u64;
+        totals.skipped += u32::from(skipped);
+    }
+
     /// Counts a frame. Every [`STATS_EVERY`], publishes the stats under the same lock
     /// as close, so an old worker cannot overwrite a replacement viewer's stats.
     pub(crate) fn record(&self, frame: Decoded, network: Duration, relayed: bool) -> bool {
@@ -157,12 +190,13 @@ impl Showing {
         }
         let t = &mut inner.totals;
         t.frames += 1;
-        t.bytes += frame.bytes as u64;
+        t.decoded += frame.outputs;
+        t.queue += frame.queue;
+        t.queue_max = t.queue_max.max(frame.queue);
         t.mac += frame.mac;
         t.decode += frame.decode;
         t.mac_max = t.mac_max.max(frame.mac);
         t.decode_max = t.decode_max.max(frame.decode);
-        t.skipped += u32::from(frame.skipped);
         let elapsed = inner.since.elapsed();
         if elapsed < STATS_EVERY {
             return false;
@@ -170,13 +204,32 @@ impl Showing {
         let t = std::mem::take(&mut inner.totals);
         inner.since = Instant::now();
         let secs = elapsed.as_secs_f32();
+        let uploads = self.uploads.take();
+        tracing::debug!(
+            received = t.received,
+            decoded = t.decoded,
+            published = t.published,
+            stale = t.stale,
+            uploaded = uploads.count,
+            secs,
+            "Video frame counts"
+        );
         self.stats.send_replace(Some(ViewerStats {
             width: inner.size.0,
             height: inner.size.1,
-            fps: t.frames as f32 / secs,
+            fps: uploads.count as f32 / secs,
+            received: t.received,
+            decoded: t.decoded,
+            published: t.published,
+            stale: t.stale,
+            uploaded: uploads.count,
             megabits_per_second: t.bytes as f32 * 8.0 / secs / 1e6,
             mac: t.mac / t.frames,
             network,
+            queue: t.queue / t.frames,
+            queue_max: t.queue_max,
+            upload: uploads.total / uploads.count.max(1),
+            upload_max: uploads.worst,
             decode: t.decode / t.frames,
             relayed,
             mac_max: t.mac_max,
@@ -254,10 +307,7 @@ struct Decoding {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Decoding {
-    fn next(
-        &self,
-        frames: &mut tokio::sync::mpsc::Receiver<legato_net::VideoFrame>,
-    ) -> Option<legato_net::VideoFrame> {
+    fn next<T>(&self, frames: &mut tokio::sync::mpsc::Receiver<T>) -> Option<T> {
         let frame = frames.blocking_recv()?;
         // Cancellation may have left frames queued. Never start decoding those.
         self.showing.is_open().then_some(frame)
@@ -323,7 +373,7 @@ async fn mirror_cursor(
 #[cfg(target_os = "macos")]
 mod host {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::Result;
     use legato_net::{EndpointId, PathKind, Session, VideoFrame, VideoSender};
@@ -429,7 +479,9 @@ mod host {
     ) {
         let result = async {
             let mut video: Option<VideoSender> = None;
+            let mut delays = super::timing::Delays::new();
             while let Some(frame) = frames.recv().await {
+                let started = Instant::now();
                 queue::while_sending(|b| stream.set_backlogged(track, b), async {
                     let sender = match &mut video {
                         Some(sender) => sender,
@@ -449,6 +501,7 @@ mod host {
                         .await
                 })
                 .await?;
+                delays.record(track, "open/write", started.elapsed());
                 if frames.needs_keyframe() {
                     // There is room again. Re-send the cached picture even if the
                     // display became still while the network was blocked.
@@ -652,12 +705,15 @@ mod viewer {
         let track = video.track;
         // Bounded, so a slow decoder slows the stream down (and the Mac skips pictures)
         // rather than falling ever further behind.
-        let (tx, mut rx) = mpsc::channel::<VideoFrame>(4);
+        let (tx, mut rx) = mpsc::channel::<(VideoFrame, Instant)>(4);
+        let receiving = showing.clone();
         let reader = tokio::spawn(async move {
             loop {
                 match video.next().await {
                     Ok(Some(frame)) => {
-                        if tx.send(frame).await.is_err() {
+                        let received = Instant::now();
+                        receiving.received(frame.data.len(), frame.skipped);
+                        if tx.send((frame, received)).await.is_err() {
                             break;
                         }
                     }
@@ -691,7 +747,8 @@ mod viewer {
                 };
                 // Pictures only make sense from a keyframe on.
                 let mut synced = false;
-                while let Some(frame) = decoding.next(&mut rx) {
+                let mut delays = super::timing::Delays::new();
+                while let Some((frame, received)) = decoding.next(&mut rx) {
                     if !synced && !frame.keyframe {
                         continue;
                     }
@@ -699,12 +756,15 @@ mod viewer {
                     let path = session.path();
                     let network = path.map_or(Duration::ZERO, |(_, rtt)| rtt / 2);
                     let started = Instant::now();
+                    let queue = started.duration_since(received);
                     match decoder.decode(&frame.data) {
                         Ok(pictures) => {
                             let decoded_at = Instant::now();
                             let decode = decoded_at - started;
+                            let outputs = pictures.len() as u32;
                             if let Some(nv12) = pictures.into_iter().last() {
                                 let picture = Picture {
+                                    uploads: showing.uploads.clone(),
                                     nv12,
                                     decoded_at,
                                     mac: frame.sender_time,
@@ -714,13 +774,14 @@ mod viewer {
                                 showing.show(track, frame.pts, picture);
                             }
                             let decoded = Decoded {
-                                bytes: frame.data.len(),
+                                outputs,
+                                queue,
                                 mac: frame.sender_time,
                                 decode,
-                                skipped: frame.skipped,
                             };
                             let relayed = matches!(path, Some((PathKind::Relay, _)));
                             showing.record(decoded, network, relayed);
+                            delays.record(track, "decoder queue", queue);
                         }
                         Err(e) => {
                             if !showing.is_open() {
