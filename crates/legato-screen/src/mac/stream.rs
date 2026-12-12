@@ -685,6 +685,7 @@ impl DisplayStream {
                 move |frame| shared.deliver(frame.image, frame.shown_at, frame.changed),
             )?
         };
+        capture.measure_changes(config.moving.is_some());
         let ticker = {
             let shared = shared.clone();
             std::thread::Builder::new()
@@ -723,6 +724,7 @@ impl DisplayStream {
             let mut p = self.shared.pipeline.lock().unwrap();
             let last_pts = p.last_pts;
             *p = Pipeline::new(config, &self.outlet)?;
+            self.capture.measure_changes(config.moving.is_some());
             p.last_pts = last_pts;
         }
         self.capture
