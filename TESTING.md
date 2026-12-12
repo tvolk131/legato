@@ -64,6 +64,12 @@ Settings regressions exercise actual app actions and the config subscription: an
 Input-routing regressions use the injection thread's peer selector with the real core receiver, without injecting OS events. They cover delayed motion from the previous controller after a handover (including a higher sequence number), held-key/button release, unrelated peer disconnects, local takeover, leave, duplicate packets, and sequence wraparound. Peer pointer reports retain their separate capture/controller path.
 
 
+Worker regressions simulate blocked reservation on a single-thread runtime and
+slow display startup across stop and same-peer reopen. A loopback transfer checks
+cancellation before reservation and publication after a successful save. On the
+real machines, drag or hold a key across display startup/resize and a large
+folder transfer. Check prompt release, pointer continuity and disconnect recovery.
+
 ### Live physical-display changes
 
 Display enumeration runs once a second off the sharing loop and updates the arrangement

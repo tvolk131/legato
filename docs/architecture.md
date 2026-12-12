@@ -35,6 +35,15 @@ pass each OS event. Injection and clipboard work are kept off the UI loop.
 The app and CLI use the same engine and state-directory lock; quit the tray app
 before invoking a CLI command that starts the engine, including `doctor`.
 
+The sharing loop routes input without waiting for virtual-display operations or
+filesystem reservations. A Mac host worker serializes display lifetimes. Each
+viewer request owns a fresh change channel: replacing or stopping it invalidates
+late capture updates, and requests made during startup retain only the latest
+resize, arrangement and path plus pending keyframe requests per track. An ordered
+storage worker owns incoming batches, dispatches blocking name reservations and
+settings writes, and leaves data transfer concurrent. Shutdown releases native
+input before waiting for the workers to finish.
+
 Physical displays are re-enumerated once a second outside the input loop, even
 when sharing is stopped. The Mac virtual display is excluded from the physical
 shared desk. Changes update the UI, peers, and capture geometry.

@@ -220,7 +220,7 @@ impl Inbox {
         Self::with_roots(downloads_dir(), clipboard)
     }
 
-    fn with_roots(
+    pub(crate) fn with_roots(
         downloads: PathBuf,
         clipboard: PathBuf,
     ) -> (Self, mpsc::UnboundedReceiver<Completion>) {
@@ -736,7 +736,7 @@ mod tests {
 
 #[cfg(test)]
 #[path = "files/tests.rs"]
-mod receive_tests;
+pub(crate) mod receive_tests;
 
 #[cfg(test)]
 #[path = "files/collect_tests.rs"]

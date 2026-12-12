@@ -165,7 +165,7 @@ async fn next(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> SessionEven
         .unwrap()
 }
 
-async fn connected(
+pub(crate) async fn connected(
     root: &Path,
 ) -> (
     Vec<Net>,
