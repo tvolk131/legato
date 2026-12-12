@@ -23,13 +23,17 @@ use tokio::sync::{mpsc, oneshot};
 use crate::arrange::{self, ConnectedPeer};
 use crate::clipboard::{ClipboardSync, Outgoing};
 use crate::config::Config;
-use crate::extend::{self, Viewing};
-use crate::files::{self, Inbox};
+use crate::extend::Viewing;
+use crate::files;
 use crate::platform::{self, Capture, Injector};
 use crate::{Ctx, Status};
 
+#[cfg(target_os = "macos")]
+mod display;
 mod input;
+mod storage;
 use input::InputReceiver;
+use storage::{Storage, Work};
 
 type BySessions = Arc<RwLock<HashMap<MachineId, Arc<Session>>>>;
 
@@ -72,6 +76,9 @@ enum Input {
 
 /// Requests from the engine's API while sharing runs.
 pub(crate) enum RunCommand {
+    #[cfg(target_os = "macos")]
+    Display(display::Update),
+    FilesReceived(files::Received),
     SendFiles {
         to: EndpointId,
         paths: Vec<PathBuf>,
@@ -217,7 +224,16 @@ pub(crate) async fn run(
 
     // Clipboard and files.
     let (copied_tx, mut copied_rx) = mpsc::unbounded_channel::<Outgoing>();
-    let (mut inbox, mut inbox_done) = Inbox::new();
+    let storage = Storage::start(ctx.engine.clone());
+    let peer_screens = |ctx: &Ctx, peer, screens: &Screens| {
+        if ctx.engine.remember_screens(peer, screens) {
+            storage.submit(Work::SaveScreens);
+        }
+        ctx.status(Status::PeerScreens {
+            id: peer,
+            screens: screens.clone(),
+        });
+    };
     let start_clipboard = |enabled: bool| {
         let tx = copied_tx.clone();
         enabled
@@ -239,7 +255,9 @@ pub(crate) async fn run(
 
     // Virtual monitor mode: this Mac's extra display shown elsewhere, or a Mac's shown here.
     #[cfg(target_os = "macos")]
-    let mut host: Option<extend::Host> = None;
+    let mut host = display::Display::new(ctx.engine.clone());
+    #[cfg(target_os = "macos")]
+    let clear_shown = || capture.send(CaptureCommand::SetShown(None));
     let mut viewing: Option<Viewing> = None;
     let mut viewer_window: Option<u64> = None;
     let frames = ctx.engine.viewer_frames.clone();
@@ -378,6 +396,14 @@ pub(crate) async fn run(
                 }
             }
             Some(command) = commands.recv() => match command {
+                #[cfg(target_os = "macos")]
+                RunCommand::Display(update) => host.apply(update, &capture, &ctx),
+                RunCommand::FilesReceived(received) => {
+                    if received.purpose == FilePurpose::Clipboard && let Some(clipboard) = &clipboard {
+                        clipboard.set_files(received.paths.clone());
+                    }
+                    ctx.status(Status::FilesReceived(received));
+                }
                 RunCommand::SendFiles { to, paths, purpose } => {
                     match by_peer.read().unwrap().get(&to).cloned() {
                         Some(session) => send_files_in_background(&ctx, session, paths, purpose),
@@ -437,26 +463,6 @@ pub(crate) async fn run(
                     arrange(&mut viewing, viewer_window, &layout_now, &ids);
                 }
             },
-            Some((info, result)) = inbox_done.recv() => match result {
-                Ok(_path) => {
-                    if let Some(received) = inbox.finished(&info) {
-                        if received.purpose == FilePurpose::Clipboard
-                            && let Some(clipboard) = &clipboard
-                        {
-                            clipboard.set_files(received.paths.clone());
-                        }
-                        ctx.status(Status::FilesReceived(received));
-                    }
-                }
-                Err(e) => {
-                    inbox.failed(&info);
-                    ctx.status(Status::FileTransferFailed {
-                        peer: info.from,
-                        sending: false,
-                        reason: format!("{e:#}"),
-                    });
-                }
-            },
             event = events.recv() => {
                 let Some(event) = event else { break };
                 match event {
@@ -470,10 +476,7 @@ pub(crate) async fn run(
                             os: session.remote.os,
                             path: session.path(),
                         });
-                        ctx.status(Status::PeerScreens {
-                            id: session.peer,
-                            screens: session.remote.screens.clone(),
-                        });
+                        peer_screens(&ctx, session.peer, &session.remote.screens);
                         session.send(Control::ControlMode(control_mode(&config)));
                         session.send(caps.announce());
                         sessions.write().unwrap().insert(machine, session.clone());
@@ -490,10 +493,7 @@ pub(crate) async fn run(
                         if by_peer.read().unwrap().contains_key(&peer) {
                             ctx.status(Status::PeerPathChanged { id: peer, path });
                             #[cfg(target_os = "macos")]
-                            if let Some(h) = host.as_mut().filter(|h| h.peer == peer) {
-                                h.set_relayed(matches!(path, Some((legato_net::PathKind::Relay, _))))
-                                    .await;
-                            }
+                            host.set_relayed(peer, matches!(path, Some((legato_net::PathKind::Relay, _))));
                         }
                     }
                     SessionEvent::PeerIssue { peer, issue } => {
@@ -502,7 +502,7 @@ pub(crate) async fn run(
                     SessionEvent::Control { peer, msg } => {
                         let Some(&machine) = ids.get(&peer) else { continue };
                         match msg {
-                            Control::FileCancel { batch } => inbox.cancel(peer, batch),
+                            Control::FileCancel { batch } => storage.submit(Work::Cancel(peer, batch)),
                             Control::Yield => {
                                 tracing::info!(
                                     "\"{}\" was used directly, so it took back control",
@@ -513,7 +513,7 @@ pub(crate) async fn run(
                                 ctx.status(Status::Controlling(None));
                             }
                             Control::Screens(screens) => {
-                                ctx.status(Status::PeerScreens { id: peer, screens: screens.clone() });
+                                peer_screens(&ctx, peer, &screens);
                                 if let Some(p) = peers.get_mut(&machine) {
                                     p.screens = screens;
                                 }
@@ -538,42 +538,13 @@ pub(crate) async fn run(
                                     platform::set_caps_lock(on);
                                 }
                             }
-                            Control::ControlMode(mode) => {
-                                if let Err(e) = ctx.engine.apply_control_mode(mode) {
-                                    ctx.status(Status::Problem(format!("Couldn't save controller settings: {e:#}")));
-                                }
-                            }
+                            Control::ControlMode(mode) => storage.submit(Work::ApplyMode(mode)),
                             Control::ExtendRequest { request, generation } => {
                                 let Some(session) = peers.get(&machine).map(|p| p.session.clone()) else {
                                     continue;
                                 };
                                 #[cfg(target_os = "macos")]
-                                {
-                                    if let Some(old) = host.take() {
-                                        capture.send(CaptureCommand::SetShown(None));
-                                        old.stop().await;
-                                    }
-                                    match extend::Host::start(session.clone(), request, generation, "Legato".into()).await {
-                                        Ok(h) => {
-                                            // While this Mac's own pointer is on it, the viewer
-                                            // shows its cursor there.
-                                            capture.send(CaptureCommand::SetShown(Some(legato_core::controller::Shown {
-                                                peer: machine,
-                                                display: h.bounds(),
-                                                id: h.display_id(),
-                                                picture: None,
-                                            })));
-                                            host = Some(h);
-                                        }
-                                        Err(e) => {
-                                            ctx.status(Status::Problem(format!(
-                                                "Couldn't show an extra display on \"{}\": {e:#}",
-                                                session.remote.name
-                                            )));
-                                            session.send(Control::ExtendStop { reason: format!("{e:#}") });
-                                        }
-                                    }
-                                }
+                                host.start(session, machine, generation, request, clear_shown);
                                 #[cfg(not(target_os = "macos"))]
                                 {
                                     let _ = (request, generation);
@@ -597,28 +568,19 @@ pub(crate) async fn run(
                             }
                             Control::ExtendResize(request) => {
                                 #[cfg(target_os = "macos")]
-                                if let Some(h) = host.as_mut().filter(|h| h.peer == peer) {
-                                    h.reconfigure(request).await;
-                                }
+                                host.resize(peer, request);
                                 #[cfg(not(target_os = "macos"))]
                                 let _ = request;
                             }
                             Control::ExtendArrange { origin, picture } => {
                                 #[cfg(target_os = "macos")]
-                                if let Some(h) = host.as_ref().filter(|h| h.peer == peer) {
-                                    h.arrange(origin).await;
-                                    // Its edges lead onto the viewer's screens beside the picture.
-                                    capture.send(CaptureCommand::SetShownPicture(Some(picture)));
-                                }
+                                host.arrange(peer, origin, picture);
                                 #[cfg(not(target_os = "macos"))]
                                 let _ = (origin, picture);
                             }
                             Control::ExtendStop { reason } => {
                                 #[cfg(target_os = "macos")]
-                                if let Some(h) = host.take_if(|h| h.peer == peer) {
-                                    capture.send(CaptureCommand::SetShown(None));
-                                    h.stop().await;
-                                }
+                                host.stop(peer, clear_shown);
                                 if viewing.as_ref().is_some_and(|v| v.peer == peer) {
                                     viewing = None;
                                     set_portal(&viewing, viewer_window, &ids);
@@ -627,9 +589,7 @@ pub(crate) async fn run(
                             }
                             Control::Keyframe { track } => {
                                 #[cfg(target_os = "macos")]
-                                if let Some(h) = host.as_ref().filter(|h| h.peer == peer) {
-                                    h.request_keyframe(track);
-                                }
+                                host.keyframe(peer, track);
                                 #[cfg(not(target_os = "macos"))]
                                 let _ = track;
                             }
@@ -669,20 +629,20 @@ pub(crate) async fn run(
                         }
                     }
                     SessionEvent::File { peer, file } => {
-                        if by_peer.read().unwrap().contains_key(&peer) { inbox.receive(peer, file); }
+                        if by_peer.read().unwrap().contains_key(&peer) { storage.submit(Work::Reserve(peer, Box::new(file))); }
                     },
                     SessionEvent::Video { peer, video } => {
                         #[cfg(windows)]
                         if let Some(v) = viewing.as_ref().filter(|v| v.peer == peer)
                             && let Some(session) = by_peer.read().unwrap().get(&peer).cloned()
                         {
-                            extend::decode(video, session, v.showing.clone());
+                            crate::extend::decode(video, session, v.showing.clone());
                             continue;
                         }
                         let _ = (peer, video);
                     }
                     SessionEvent::Disconnected { peer, reason } => {
-                        inbox.disconnected(peer);
+                        storage.submit(Work::Disconnected(peer));
                         let Some(&machine) = ids.get(&peer) else { continue };
                         if let Some(p) = peers.remove(&machine) {
                             ctx.status(Status::PeerDisconnected {
@@ -694,10 +654,7 @@ pub(crate) async fn run(
                         sessions.write().unwrap().remove(&machine);
                         by_peer.write().unwrap().remove(&peer);
                         #[cfg(target_os = "macos")]
-                        if let Some(h) = host.take_if(|h| h.peer == peer) {
-                            capture.send(CaptureCommand::SetShown(None));
-                            h.stop().await;
-                        }
+                        host.stop(peer, clear_shown);
                         if viewing.as_ref().is_some_and(|v| v.peer == peer) {
                             viewing = None;
                             set_portal(&viewing, viewer_window, &ids);
@@ -712,10 +669,6 @@ pub(crate) async fn run(
             }
         }
     }
-    #[cfg(target_os = "macos")]
-    if let Some(h) = host.take() {
-        h.stop().await;
-    }
     if let Some(v) = viewing {
         let peer = v.peer;
         drop(v);
@@ -724,11 +677,18 @@ pub(crate) async fn run(
             reason: String::new(),
         });
     }
-    drop(clipboard);
     drop(capture);
     let _ = inject_tx.send(Input::Stop);
     let _ = injector.join();
-    Ok(())
+    drop(clipboard);
+    #[cfg(target_os = "macos")]
+    {
+        let (display, files) = tokio::join!(host.shutdown(), storage.shutdown());
+        display?;
+        files
+    }
+    #[cfg(not(target_os = "macos"))]
+    storage.shutdown().await
 }
 
 /// Owns the receiver and injector: turns a peer's input into local events.

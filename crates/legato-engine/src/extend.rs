@@ -376,7 +376,7 @@ mod host {
     use std::time::{Duration, Instant};
 
     use anyhow::Result;
-    use legato_net::{EndpointId, PathKind, Session, VideoFrame, VideoSender};
+    use legato_net::{PathKind, Session, VideoFrame, VideoSender};
     use legato_proto::{Control, ExtendRequest, Rect, video_track};
     use legato_screen::mac::{DisplayStream, StreamConfig};
 
@@ -408,7 +408,6 @@ mod host {
 
     /// This Mac's extra display, streaming to one viewer.
     pub(crate) struct Host {
-        pub(crate) peer: EndpointId,
         generation: u64,
         request: ExtendRequest,
         relayed: bool,
@@ -525,20 +524,23 @@ mod host {
             session: Arc<Session>,
             request: ExtendRequest,
             generation: u64,
-            name: String,
+            current: impl Fn() -> bool + Send + 'static,
         ) -> Result<Self> {
             let (sharp_tx, sharp_rx) = queue::channel();
             let (moving_tx, moving_rx) = queue::channel();
             let relayed = matches!(session.path(), Some((PathKind::Relay, _)));
             let config = stream_config(request, relayed);
             let stream = tokio::task::spawn_blocking(move || {
-                DisplayStream::start(&name, config, move |frame| {
+                anyhow::ensure!(current(), "viewer closed before startup");
+                let stream = DisplayStream::start("Legato", config, move |frame| {
                     if frame.track == video_track::MOVING {
                         moving_tx.push(frame);
                     } else {
                         sharp_tx.push(frame);
                     }
-                })
+                })?;
+                anyhow::ensure!(current(), "viewer closed during startup");
+                Ok::<_, anyhow::Error>(stream)
             })
             .await??;
             let stream = Arc::new(stream);
@@ -590,7 +592,6 @@ mod host {
                 })
             });
             Ok(Self {
-                peer: session.peer,
                 generation,
                 request,
                 relayed,
@@ -620,10 +621,14 @@ mod host {
             }
         }
 
-        pub(crate) fn request_keyframe(&self, track: u8) {
+        pub(crate) async fn request_keyframe(&self, track: u8) {
             let stream = self.stream.clone();
             // Re-encoding a still picture takes a few milliseconds.
-            tokio::task::spawn_blocking(move || stream.request_keyframe(track));
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || stream.request_keyframe(track)).await
+            {
+                tracing::warn!("couldn't request keyframe: {error}");
+            }
         }
 
         /// Where the display is, in this Mac's native coordinates.

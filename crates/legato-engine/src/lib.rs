@@ -360,12 +360,17 @@ impl Engine {
         result
     }
 
-    fn remember_screens(&self, id: EndpointId, screens: &Screens) {
+    fn remember_screens(&self, id: EndpointId, screens: &Screens) -> bool {
         let mut known = self.known_screens.lock().unwrap();
         if known.get(&id) == Some(screens) {
-            return;
+            return false;
         }
         known.insert(id, screens.clone());
+        true
+    }
+
+    fn save_known_screens(&self) {
+        let known = self.known_screens();
         let by_id: HashMap<String, &Screens> =
             known.iter().map(|(k, v)| (k.to_string(), v)).collect();
         if let Ok(json) = serde_json::to_vec_pretty(&by_id)
@@ -384,9 +389,6 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     pub(crate) fn status(&self, status: Status) {
-        if let Status::PeerScreens { id, screens } = &status {
-            self.engine.remember_screens(*id, screens);
-        }
         let _ = self.engine.status.send(status);
     }
 }
