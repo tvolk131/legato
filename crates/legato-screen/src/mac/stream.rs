@@ -435,10 +435,11 @@ impl Stages {
         }
         let line = (self.captured.count > 0).then(|| {
             format!(
-                "Extra display, last {:.0} s: {} pictures. Captured {} after appearing, \
+                "Extra display, last {:.1} s: {} pictures, {} encoded. Captured {} after appearing, \
                  waited {} for the encoder, encoded in {}; {} skipped as newer ones came.",
                 self.since.elapsed().as_secs_f64(),
                 self.captured.count,
+                self.encoded.count,
                 self.captured.summary(),
                 self.waited.summary(),
                 self.encoded.summary(),

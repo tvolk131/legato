@@ -98,16 +98,12 @@ fn window_contents(m: &Model, size: Size) -> Element<'_, Message> {
 
 /// The stats shown over the Mac's display: what's streaming, how far behind it is, and
 /// its worst frames (what shows as stutter).
-pub fn stats_text(
-    stats: &legato_engine::ViewerStats,
-    display: std::time::Duration,
-    display_worst: std::time::Duration,
-) -> [String; 3] {
+pub fn stats_text(stats: &legato_engine::ViewerStats) -> [String; 4] {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-    let total = stats.mac + stats.network + stats.decode + display;
+    let total = stats.mac + stats.network + stats.queue + stats.decode + stats.upload;
     [
         format!(
-            "{}×{}{} · {:.0} fps · {:.1} Mbit/s · {}",
+            "{}×{}{} · {:.0} fps uploaded · {:.1} Mbit/s · {}",
             stats.width,
             stats.height,
             if stats.moving { " while moving" } else { "" },
@@ -116,19 +112,29 @@ pub fn stats_text(
             if stats.relayed { "via relay" } else { "direct" }
         ),
         format!(
-            "{:.0} ms behind: Mac {:.0} · network {:.0} · decode {:.0} · display {:.0}",
+            "Est. {:.0} ms: Mac {:.0} · network {:.0} · queue {:.0} · decode {:.0} · upload {:.0}",
             ms(total),
             ms(stats.mac),
             ms(stats.network),
+            ms(stats.queue),
             ms(stats.decode),
-            ms(display)
+            ms(stats.upload)
         ),
         format!(
-            "Worst: Mac {:.0} · decode {:.0} · display {:.0} · longest gap {:.0} ms · {} skipped",
+            "Worst (ms): Mac {:.0} · queue {:.0} · decode {:.0} · upload {:.0} · gap {:.0}",
             ms(stats.mac_max),
+            ms(stats.queue_max),
             ms(stats.decode_max),
-            ms(display_worst.max(display)),
+            ms(stats.upload_max),
             ms(stats.longest_gap),
+        ),
+        format!(
+            "{} received · {} decoded · {} published · {} uploaded · {} stale · {} skipped",
+            stats.received,
+            stats.decoded,
+            stats.published,
+            stats.uploaded,
+            stats.stale,
             stats.skipped
         ),
     ]
@@ -139,7 +145,7 @@ pub fn stats_text(
 pub fn viewer(
     name: &str,
     pictures: Option<crate::viewer::Picture>,
-    stats: Option<[String; 3]>,
+    stats: Option<[String; 4]>,
 ) -> Element<'static, Message> {
     let content: Element<'static, Message> = match pictures {
         Some(pictures) => {
@@ -176,13 +182,14 @@ pub fn viewer(
         .into()
 }
 
-pub(crate) fn stats_panel([line1, line2, line3]: [String; 3]) -> Element<'static, Message> {
+pub(crate) fn stats_panel([line1, line2, line3, line4]: [String; 4]) -> Element<'static, Message> {
     container(
         container(
             column![
                 typography(line1, TypeScale::LabelMedium),
                 typography(line2, TypeScale::LabelMedium),
                 typography(line3, TypeScale::LabelMedium),
+                typography(line4, TypeScale::LabelMedium),
             ]
             .spacing(2),
         )
