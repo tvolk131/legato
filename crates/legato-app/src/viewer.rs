@@ -175,19 +175,25 @@ impl shader::Primitive for Primitive {
         let frame = &picture.nv12;
         let size = (frame.width, frame.height);
         if pipeline.textures.as_ref().is_none_or(|t| t.size != size) {
-            pipeline.textures = Some(Textures::new(device, pipeline, size));
+            let previous = pipeline.textures.take();
+            let cached = pipeline
+                .spare
+                .take()
+                .filter(|textures| textures.size == size);
+            pipeline.textures =
+                Some(cached.unwrap_or_else(|| Textures::new(device, pipeline, size)));
+            pipeline.spare = previous;
         }
         let textures = pipeline.textures.as_ref().expect("just made");
         if !pipeline
             .uploaded
-            .as_ref()
-            .is_some_and(|last| std::sync::Arc::ptr_eq(last, picture))
+            .upgrade()
+            .is_some_and(|last| std::sync::Arc::ptr_eq(&last, picture))
         {
             let (w, h) = size;
             upload(queue, &textures.y, frame.y(), frame.stride, w, h);
             upload(queue, &textures.uv, frame.uv(), frame.stride, w / 2, h / 2);
-            // Holding the frame also keeps its address from being reused by a new one.
-            pipeline.uploaded = Some(picture.clone());
+            pipeline.uploaded = std::sync::Arc::downgrade(picture);
             let us = picture.decoded_at.elapsed().as_micros() as u64;
             DISPLAY_US.store(us, Ordering::Relaxed);
             DISPLAY_MAX_US.fetch_max(us, Ordering::Relaxed);
@@ -255,7 +261,8 @@ pub struct Pipeline {
     srgb: bool,
     last_uniforms: Option<[f32; 4]>,
     textures: Option<Textures>,
-    uploaded: Option<ViewerFrame>,
+    spare: Option<Textures>,
+    uploaded: std::sync::Weak<legato_engine::Picture>,
 }
 
 struct Textures {
@@ -411,7 +418,8 @@ impl shader::Pipeline for Pipeline {
             srgb: format.is_srgb(),
             last_uniforms: None,
             textures: None,
-            uploaded: None,
+            spare: None,
+            uploaded: std::sync::Weak::new(),
         }
     }
 }

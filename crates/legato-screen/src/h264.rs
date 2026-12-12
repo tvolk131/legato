@@ -14,6 +14,9 @@ const START: [u8; 4] = [0, 0, 0, 1];
 /// Converts length-prefixed NAL units (AVCC, as VideoToolbox produces them) to Annex B,
 /// appending to `out`. `len_size` is the size of each length prefix.
 pub fn avcc_to_annex_b(avcc: &[u8], len_size: usize, out: &mut Vec<u8>) -> Option<()> {
+    if !(1..=4).contains(&len_size) {
+        return None;
+    }
     let mut rest = avcc;
     while !rest.is_empty() {
         if rest.len() < len_size {
@@ -27,6 +30,17 @@ pub fn avcc_to_annex_b(avcc: &[u8], len_size: usize, out: &mut Vec<u8>) -> Optio
         out.extend_from_slice(&START);
         out.extend_from_slice(unit);
         rest = &rest[len..];
+    }
+    Some(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn replace_avcc_lengths(mut data: &mut [u8]) -> Option<()> {
+    while !data.is_empty() {
+        let (length, rest) = data.split_first_chunk_mut::<4>()?;
+        let size = u32::from_be_bytes(*length) as usize;
+        data = rest.get_mut(size..)?;
+        *length = START;
     }
     Some(())
 }
@@ -88,6 +102,8 @@ mod tests {
         }
         let mut annex_b = Vec::new();
         avcc_to_annex_b(&avcc, 4, &mut annex_b).unwrap();
+        replace_avcc_lengths(&mut avcc).unwrap();
+        assert_eq!(avcc, annex_b);
         assert_eq!(units(&annex_b), [&sps[..], &idr[..]]);
         assert!(is_keyframe(&annex_b));
         assert_eq!(unit_type(&sps), Some(nal::SPS));
@@ -97,5 +113,10 @@ mod tests {
     fn truncated_avcc_is_refused() {
         let mut out = Vec::new();
         assert_eq!(avcc_to_annex_b(&[0, 0, 0, 9, 1, 2], 4, &mut out), None);
+        assert_eq!(avcc_to_annex_b(&[1], 0, &mut out), None);
+        assert_eq!(replace_avcc_lengths(&mut [0, 0, 0, 9, 1, 2]), None);
+        assert_eq!(replace_avcc_lengths(&mut [0, 0, 0, 1, 5, 1]), None);
+        avcc_to_annex_b(&[0, 2, 5, 6], 2, &mut out).unwrap();
+        assert_eq!(out, [0, 0, 0, 1, 5, 6]);
     }
 }

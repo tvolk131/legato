@@ -6,7 +6,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
@@ -298,11 +298,6 @@ unsafe fn to_annex_b(sample: &CMSampleBuffer) -> Result<EncodedFrame> {
             bail!("encoded frame has no data");
         };
         let len = block.data_length();
-        let mut avcc = vec![0u8; len];
-        check(
-            block.copy_data_bytes(0, len, NonNull::new_unchecked(avcc.as_mut_ptr().cast())),
-            "reading an encoded frame",
-        )?;
         let keyframe = !not_sync(sample);
         let Some(format) = sample.format_description() else {
             bail!("encoded frame has no format");
@@ -339,8 +334,22 @@ unsafe fn to_annex_b(sample: &CMSampleBuffer) -> Result<EncodedFrame> {
                 h264::push_nal(std::slice::from_raw_parts(set, size), &mut out);
             }
         }
-        if h264::avcc_to_annex_b(&avcc, nal_len as usize, &mut out).is_none() {
-            bail!("malformed encoded frame");
+        let start = out.len();
+        out.resize(start + len, 0);
+        check(
+            block.copy_data_bytes(
+                0,
+                len,
+                NonNull::new_unchecked(out[start..].as_mut_ptr().cast()),
+            ),
+            "reading an encoded frame",
+        )?;
+        if nal_len == 4 {
+            h264::replace_avcc_lengths(&mut out[start..]).context("malformed encoded frame")?;
+        } else {
+            let avcc = out.split_off(start);
+            h264::avcc_to_annex_b(&avcc, nal_len as usize, &mut out)
+                .context("malformed encoded frame")?;
         }
         let pts = sample.presentation_time_stamp();
         // Exact for the microsecond timestamps `encode` is given.

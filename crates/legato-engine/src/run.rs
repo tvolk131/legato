@@ -16,13 +16,12 @@ use legato_core::controller::{
 use legato_core::{ActivityFilter, Inject, KeyRemap, Layout, MachineId, Origin};
 use legato_net::{EndpointId, Session, SessionEvent};
 use legato_proto::{
-    ClipboardContent, Control, ControlMode, Datagram, ExtendRequest, FilePurpose, Os, Point,
-    Screens, blob,
+    Control, ControlMode, Datagram, ExtendRequest, FilePurpose, Os, Point, Screens, blob,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::arrange::{self, ConnectedPeer};
-use crate::clipboard::{ClipboardSync, Copied};
+use crate::clipboard::{ClipboardSync, Outgoing};
 use crate::config::Config;
 use crate::extend::{self, Viewing};
 use crate::files::{self, Inbox};
@@ -217,15 +216,19 @@ pub(crate) async fn run(
     };
 
     // Clipboard and files.
-    let (copied_tx, mut copied_rx) = mpsc::unbounded_channel::<Copied>();
+    let (copied_tx, mut copied_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (mut inbox, mut inbox_done) = Inbox::new();
     let start_clipboard = |enabled: bool| {
         let tx = copied_tx.clone();
         enabled
             .then(|| {
-                ClipboardSync::start(move |c| {
-                    let _ = tx.send(c);
-                })
+                let sessions = sessions.clone();
+                ClipboardSync::start(
+                    move || !sessions.read().unwrap().is_empty(),
+                    move |c| {
+                        let _ = tx.send(c);
+                    },
+                )
             })
             .flatten()
     };
@@ -353,13 +356,12 @@ pub(crate) async fn run(
                 ctx.status(Status::Controlling(id));
             }
             Some(copied) = copied_rx.recv() => match copied {
-                Copied::Content(content) => {
-                    let Ok(bytes) = postcard::to_stdvec(&content) else { continue };
+                Outgoing::Content(bytes) => {
                     for p in peers.values() {
                         p.session.send_blob(blob::CLIPBOARD, bytes.clone());
                     }
                 }
-                Copied::Files(paths) => {
+                Outgoing::Files(paths) => {
                     for p in peers.values() {
                         send_files_in_background(&ctx, p.session.clone(), paths.clone(), FilePurpose::Clipboard);
                     }
@@ -663,10 +665,7 @@ pub(crate) async fn run(
                         if tag == blob::CLIPBOARD
                             && let Some(clipboard) = &clipboard
                         {
-                            match postcard::from_bytes::<ClipboardContent>(&data) {
-                                Ok(content) => clipboard.set(content),
-                                Err(e) => tracing::debug!("ignoring malformed clipboard blob: {e}"),
-                            }
+                            clipboard.set(data);
                         }
                     }
                     SessionEvent::File { peer, file } => {

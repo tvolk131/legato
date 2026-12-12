@@ -3,6 +3,7 @@
 //! ScreenCaptureKit only delivers a frame when something on the display changed.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,7 @@ type Callback = Mutex<Box<dyn FnMut(Frame) + Send>>;
 
 struct Ivars {
     on_frame: Callback,
+    measure_changes: AtomicBool,
 }
 
 define_class!(
@@ -80,11 +82,15 @@ define_class!(
             let Some(image) = (unsafe { sample.image_buffer() }) else {
                 return;
             };
-            let size = (
-                CVPixelBufferGetWidth(&image),
-                CVPixelBufferGetHeight(&image),
-            );
-            let changed = changed_share(info, size).unwrap_or(1.0);
+            let changed = if self.ivars().measure_changes.load(Ordering::Relaxed) {
+                let size = (
+                    CVPixelBufferGetWidth(&image),
+                    CVPixelBufferGetHeight(&image),
+                );
+                changed_share(info, size).unwrap_or(1.0)
+            } else {
+                1.0
+            };
             let shown_at = shown_at(sample);
             if let Ok(mut on_frame) = self.ivars().on_frame.lock() {
                 on_frame(Frame {
@@ -99,7 +105,10 @@ define_class!(
 
 impl Output {
     fn new(on_frame: Callback) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(Ivars { on_frame });
+        let this = Self::alloc().set_ivars(Ivars {
+            on_frame,
+            measure_changes: AtomicBool::new(true),
+        });
         // SAFETY: NSObject's designated initialiser.
         unsafe { msg_send![super(this), init] }
     }
@@ -157,30 +166,28 @@ fn changed_share(info: &CFDictionary, size: (usize, usize)) -> Option<f64> {
         return None;
     }
     // SAFETY: a lookup in a valid dictionary; each element is checked before use.
-    let rects: Vec<CGRect> = unsafe {
+    unsafe {
         let key: *const CFString = &**SCStreamFrameInfoDirtyRects as *const _ as *const CFString;
         let rects = (info.value(key.cast()) as *const CFArray).as_ref()?;
-        (0..rects.count())
-            .filter_map(|i| {
-                let item = (rects.value_at_index(i) as *const AnyObject).as_ref()?;
-                // Documented as NSValues; CGRect dictionaries in practice.
-                if let Some(value) = item.downcast_ref::<NSValue>() {
-                    return Some(value.rectValue());
-                }
-                item.downcast_ref::<NSDictionary>()?;
-                let mut rect = CGRect::default();
-                let dict = item as *const AnyObject as *const CFDictionary;
-                CGRectMakeWithDictionaryRepresentation(dict.as_ref(), &mut rect).then_some(rect)
-            })
-            .collect()
-    };
-    Some(covered(&rects, size) / area)
+        let changes = (0..rects.count()).filter_map(|i| {
+            let item = (rects.value_at_index(i) as *const AnyObject).as_ref()?;
+            // Documented as NSValues; CGRect dictionaries in practice.
+            if let Some(value) = item.downcast_ref::<NSValue>() {
+                return Some(value.rectValue());
+            }
+            item.downcast_ref::<NSDictionary>()?;
+            let mut rect = CGRect::default();
+            let dict = item as *const AnyObject as *const CFDictionary;
+            CGRectMakeWithDictionaryRepresentation(dict.as_ref(), &mut rect).then_some(rect)
+        });
+        Some(covered_area(changes, size) / area)
+    }
 }
 
 /// The area `rects` cover within `size`, counting overlaps once.
-fn covered(rects: &[CGRect], size: (usize, usize)) -> f64 {
+fn covered_area(rects: impl Iterator<Item = CGRect>, size: (usize, usize)) -> f64 {
     let (w, h) = (size.0 as f64, size.1 as f64);
-    let clip = |r: &CGRect| {
+    let clip = |r: CGRect| {
         let (x0, y0) = (r.origin.x.max(0.0), r.origin.y.max(0.0));
         let (x1, y1) = (
             (r.origin.x + r.size.width).min(w),
@@ -188,21 +195,35 @@ fn covered(rects: &[CGRect], size: (usize, usize)) -> f64 {
         );
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
     };
-    let rects: Vec<_> = rects.iter().filter_map(clip).collect();
+    let mut clipped = rects.filter_map(clip);
+    let Some(first) = clipped.next() else {
+        return 0.0;
+    };
+    let first_area = (first.2 - first.0) * (first.3 - first.1);
+    if first_area == w * h {
+        return first_area;
+    }
+    let Some(second) = clipped.next() else {
+        return first_area;
+    };
+    let rects: Vec<_> = [first, second].into_iter().chain(clipped).collect();
     // Sweep across x: in each band between rectangle edges, add up the covered height.
     let mut xs: Vec<f64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
     xs.sort_by(f64::total_cmp);
     xs.dedup();
     let mut total = 0.0;
+    let mut spans = Vec::with_capacity(rects.len());
     for &[left, right] in xs.array_windows() {
-        let mut spans: Vec<(f64, f64)> = rects
-            .iter()
-            .filter(|r| r.0 <= left && r.2 >= right)
-            .map(|r| (r.1, r.3))
-            .collect();
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        spans.clear();
+        spans.extend(
+            rects
+                .iter()
+                .filter(|r| r.0 <= left && r.2 >= right)
+                .map(|r| (r.1, r.3)),
+        );
+        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let (mut height, mut reach) = (0.0, f64::MIN);
-        for (top, bottom) in spans {
+        for &(top, bottom) in &spans {
             if bottom > reach {
                 height += bottom - top.max(reach);
                 reach = bottom;
@@ -220,7 +241,7 @@ pub fn screen_recording_allowed() -> bool {
 
 pub struct ScreenCapture {
     stream: Retained<SCStream>,
-    _output: Retained<Output>,
+    output: Retained<Output>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -309,6 +330,13 @@ fn configuration(width: u32, height: u32, fps: u32) -> Retained<SCStreamConfigur
 }
 
 impl ScreenCapture {
+    pub(super) fn measure_changes(&self, enabled: bool) {
+        self.output
+            .ivars()
+            .measure_changes
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Changes the captured size and frame rate while running.
     pub fn reconfigure(&self, width: u32, height: u32, fps: u32) -> Result<()> {
         let config = configuration(width, height, fps);
@@ -365,7 +393,7 @@ impl ScreenCapture {
             })?;
             Ok(Self {
                 stream,
-                _output: output,
+                output,
                 _queue: queue,
             })
         }
@@ -397,6 +425,7 @@ mod tests {
 
     #[test]
     fn covered_area_counts_overlaps_once_and_stays_on_the_picture() {
+        let covered = |rects: &[CGRect], size| covered_area(rects.iter().copied(), size);
         let size = (100, 100);
         assert_eq!(covered(&[], size), 0.0);
         assert_eq!(covered(&[rect(10.0, 10.0, 20.0, 10.0)], size), 200.0);
@@ -410,5 +439,9 @@ mod tests {
         assert_eq!(covered(&[rect(90.0, 90.0, 20.0, 20.0)], size), 100.0);
         assert_eq!(covered(&[rect(200.0, 0.0, 20.0, 20.0)], size), 0.0);
         assert_eq!(covered(&[rect(-50.0, -50.0, 500.0, 500.0)], size), 10_000.0);
+        let full = std::iter::once(rect(0.0, 0.0, 100.0, 100.0)).chain(std::iter::from_fn(|| {
+            panic!("full coverage must short-circuit")
+        }));
+        assert_eq!(covered_area(full, size), 10_000.0);
     }
 }

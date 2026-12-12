@@ -263,7 +263,7 @@ pub enum PathKind {
 /// Latest-wins mailbox for outbound blobs of a single tag.
 #[derive(Debug, Default)]
 struct BlobSlot {
-    pending: std::sync::Mutex<Option<Vec<u8>>>,
+    pending: std::sync::Mutex<Option<Bytes>>,
     notify: Notify,
 }
 
@@ -321,7 +321,7 @@ impl Session {
     /// Outbound blobs for the same `tag` are latest-wins: if a previous blob of the
     /// same tag is still in flight when a newer one is queued, the older stream is
     /// reset and replaced so a slow transfer cannot overwrite a newer clipboard copy.
-    pub fn send_blob(&self, tag: u8, data: Vec<u8>) {
+    pub fn send_blob(&self, tag: u8, data: impl Into<Bytes>) {
         if self.conn.close_reason().is_some() {
             return;
         }
@@ -336,7 +336,7 @@ impl Session {
                 })
                 .clone()
         };
-        *slot.pending.lock().unwrap() = Some(data);
+        *slot.pending.lock().unwrap() = Some(data.into());
         slot.notify.notify_one();
     }
 

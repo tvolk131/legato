@@ -22,13 +22,35 @@ const MAX_PIXELS: usize = 8192 * 8192;
 
 /// Something the user copied on this machine.
 #[derive(Debug, Clone, PartialEq, Hash)]
-pub(crate) enum Copied {
+enum Copied {
     Content(ClipboardContent),
     Files(Vec<PathBuf>),
 }
 
+pub(crate) enum Outgoing {
+    Content(bytes::Bytes),
+    Files(Vec<PathBuf>),
+}
+
+impl Copied {
+    fn outgoing(self) -> Option<Outgoing> {
+        match self {
+            Self::Files(paths) => Some(Outgoing::Files(paths)),
+            Self::Content(content) => {
+                let bytes = postcard::to_stdvec(&content).ok()?;
+                if bytes.len() as u64 > legato_proto::MAX_BLOB_LEN {
+                    tracing::debug!("skipping oversized serialized clipboard blob");
+                    return None;
+                }
+                Some(Outgoing::Content(bytes.into()))
+            }
+        }
+    }
+}
+
 enum Command {
-    Set(Copied),
+    Set(Vec<u8>),
+    Files(Vec<PathBuf>),
     Stop,
 }
 
@@ -40,11 +62,14 @@ pub(crate) struct ClipboardSync {
 impl ClipboardSync {
     /// Starts watching. `on_copy` is called (on the watcher thread) with anything the user
     /// copies on this machine.
-    pub(crate) fn start(on_copy: impl FnMut(Copied) + Send + 'static) -> Option<Self> {
+    pub(crate) fn start(
+        connected: impl Fn() -> bool + Send + 'static,
+        on_copy: impl FnMut(Outgoing) + Send + 'static,
+    ) -> Option<Self> {
         let (commands, rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("legato-clipboard".into())
-            .spawn(move || watch(rx, on_copy))
+            .spawn(move || watch(rx, connected, on_copy))
             .ok()?;
         Some(Self {
             commands,
@@ -53,13 +78,13 @@ impl ClipboardSync {
     }
 
     /// Puts contents from a peer on this machine's clipboard.
-    pub(crate) fn set(&self, content: ClipboardContent) {
-        let _ = self.commands.send(Command::Set(Copied::Content(content)));
+    pub(crate) fn set(&self, data: Vec<u8>) {
+        let _ = self.commands.send(Command::Set(data));
     }
 
     /// Puts received files on this machine's clipboard, ready to paste.
     pub(crate) fn set_files(&self, paths: Vec<PathBuf>) {
-        let _ = self.commands.send(Command::Set(Copied::Files(paths)));
+        let _ = self.commands.send(Command::Files(paths));
     }
 }
 
@@ -78,7 +103,11 @@ fn hash(content: &Copied) -> u64 {
     h.finish()
 }
 
-fn watch(rx: mpsc::Receiver<Command>, mut on_copy: impl FnMut(Copied)) {
+fn watch(
+    rx: mpsc::Receiver<Command>,
+    connected: impl Fn() -> bool,
+    mut on_copy: impl FnMut(Outgoing),
+) {
     let mut clipboard = match arboard::Clipboard::new() {
         Ok(c) => c,
         Err(e) => {
@@ -90,14 +119,15 @@ fn watch(rx: mpsc::Receiver<Command>, mut on_copy: impl FnMut(Copied)) {
     // What's on the clipboard because a peer put it there.
     let mut from_peer: Option<u64> = None;
     loop {
-        match rx.recv_timeout(POLL) {
-            Ok(Command::Set(content)) => {
-                from_peer = Some(hash(&content));
-                if let Err(e) = write(&mut clipboard, &content) {
-                    tracing::debug!("couldn't set the clipboard: {e:#}");
+        let content = match rx.recv_timeout(POLL) {
+            Ok(Command::Set(data)) => match postcard::from_bytes(&data) {
+                Ok(content) => Copied::Content(content),
+                Err(error) => {
+                    tracing::debug!("ignoring malformed clipboard blob: {error}");
+                    continue;
                 }
-                seen = platform::clipboard_change_count();
-            }
+            },
+            Ok(Command::Files(paths)) => Copied::Files(paths),
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {
                 let now = platform::clipboard_change_count();
@@ -105,16 +135,28 @@ fn watch(rx: mpsc::Receiver<Command>, mut on_copy: impl FnMut(Copied)) {
                     continue;
                 }
                 seen = now;
+                if !connected() {
+                    from_peer = None;
+                    continue;
+                }
                 let Some(content) = read(&mut clipboard) else {
                     continue;
                 };
-                if from_peer == Some(hash(&content)) {
+                if from_peer.is_some_and(|previous| previous == hash(&content)) {
                     continue;
                 }
                 from_peer = None;
-                on_copy(content);
+                if let Some(outgoing) = content.outgoing() {
+                    on_copy(outgoing);
+                }
+                continue;
             }
+        };
+        from_peer = Some(hash(&content));
+        if let Err(error) = write(&mut clipboard, &content) {
+            tracing::debug!("couldn't set the clipboard: {error:#}");
         }
+        seen = platform::clipboard_change_count();
     }
 }
 
@@ -203,6 +245,20 @@ pub(crate) fn decode_png(png: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outgoing_clipboard_is_wire_compatible_and_shared() {
+        let content = ClipboardContent::Text("hello".into());
+        let Some(Outgoing::Content(bytes)) = Copied::Content(content.clone()).outgoing() else {
+            panic!()
+        };
+        let other = bytes.clone();
+        assert_eq!(bytes.as_ptr(), other.as_ptr());
+        assert_eq!(
+            postcard::from_bytes::<ClipboardContent>(&bytes).unwrap(),
+            content
+        );
+    }
 
     #[test]
     fn images_survive_the_trip() {
