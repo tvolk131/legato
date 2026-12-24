@@ -352,7 +352,7 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Active displays with Legato's identity.
-fn legato_displays() -> Vec<u32> {
+pub(super) fn legato_displays() -> Vec<u32> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
     // SAFETY: the buffer holds 32 ids.

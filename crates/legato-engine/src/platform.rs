@@ -45,6 +45,8 @@ mod imp {
         None
     }
 
+    pub use legato_screen::mac::clicks::describe_click;
+
     pub use legato_macos::caps_lock;
 
     pub fn set_caps_lock(on: bool) {
@@ -91,6 +93,9 @@ mod imp {
         Some(legato_windows::cursor_state())
     }
 
+    pub fn describe_click(_pos: legato_proto::Point, _reply: impl FnOnce(String) + Send + 'static) {
+    }
+
     pub use legato_windows::client_area as window_area;
 
     pub use legato_windows::{caps_lock, set_caps_lock};
@@ -100,6 +105,10 @@ pub use imp::{check_permissions, clipboard_change_count, receiver_config};
 
 /// How the cursor looks to the OS, for the log (Windows only).
 pub use imp::cursor_state;
+
+/// What a click about to be posted lands on, for the log (only on a Mac, while it shows an
+/// extra display).
+pub use imp::describe_click;
 
 /// Whether this machine's Caps Lock is on.
 pub use imp::caps_lock;
