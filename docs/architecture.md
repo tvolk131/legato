@@ -75,6 +75,15 @@ controller then drops their old routes and swallows subsequent physical releases
 so they do not become unmatched releases on another machine. Drag transitions
 that remain within one Mac visit retain the held button.
 
+While a peer drives the Mac, keys posted by another Mac program (dictation, voice
+control) pass through without taking control back; only a real keyboard's keys do.
+Motion, clicks and scrolling take control whoever posts them, because motion and
+clicks move the shared pointer and scroll-smoothing tools repost the user's own
+scrolling. macOS marks the difference with the event's source process ID. A tool
+that reposts the user's keys, such as some key remappers, therefore does not take
+control until the pointer moves. Windows ignores all injected input here, including
+motion, clicks and scrolling.
+
 `Enter` carries a position and sequence baseline, without held modifiers or lock
 state. Caps Lock is synchronized separately using change clocks and an endpoint-ID
 tie-breaker. Num Lock and Scroll Lock are not shared. Automatic Secure Input
