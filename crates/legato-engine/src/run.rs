@@ -756,8 +756,14 @@ fn inject_loop(
                     (moves_came, moves_used) = (0, 0);
                 }
                 let key_down = matches!(msg, Control::Key { down: true, .. });
+                let clicked = match msg {
+                    Control::Button {
+                        down: true, pos, ..
+                    } => Some(pos),
+                    _ => None,
+                };
                 input.control(peer, now, msg, &mut out);
-                if key_down {
+                if key_down || clicked.is_some() {
                     let name = || {
                         sessions
                             .read()
@@ -766,7 +772,14 @@ fn inject_loop(
                             .map_or_else(|| peer.fmt_short().to_string(), |s| s.remote.name.clone())
                     };
                     if input.driver == Some(peer) && input.receiver.is_controlled() {
-                        if !std::mem::replace(&mut typing_noted, true) {
+                        if let Some(pos) = clicked {
+                            // Every click: when some seem to go missing, this tells the
+                            // ones that never came from the ones another window took.
+                            let name = name();
+                            platform::describe_click(pos, move |landing| {
+                                tracing::info!("A click from \"{name}\" is on {landing}.");
+                            });
+                        } else if !std::mem::replace(&mut typing_noted, true) {
                             tracing::info!(
                                 "Typing from \"{}\" goes to {}.",
                                 name(),
@@ -776,7 +789,8 @@ fn inject_loop(
                         }
                     } else if !std::mem::replace(&mut ignored_noted, true) {
                         tracing::info!(
-                            "Typing from \"{}\" was ignored: it isn't driving this machine now.",
+                            "{} from \"{}\" was ignored: it isn't driving this machine now.",
+                            if key_down { "Typing" } else { "A click" },
                             name()
                         );
                     }

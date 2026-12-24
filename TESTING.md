@@ -213,6 +213,14 @@ cursor images (including each edge/corner and one-sided frame resize), and check
 missing, empty, oversized and unfamiliar images. It never sets/moves the cursor or
 creates a display, and requests no permissions. Desktop access is needed for AppKit.
 
+While the Mac shows an extra display, its log names the window under each click from the
+PC, such as `A click from "PC" is on the extra display at (640, 300), on Slack (window
+layer 25).` Layer 0 is an ordinary window; higher layers are panels, menus and overlays.
+A click with no line never reached the Mac: look in the PC's log for `is covered here
+by`. `cargo test --locked -p legato-screen --test mac_click_target -- --ignored` checks
+the lookup with a small window shown for a moment. It doesn't click, move the cursor or
+take focus.
+
 On the real Mac/Windows pair, open the extra display and use the **Windows mouse** to
 hover over Mac text, links, and all four edges/corners of a normal window. Test both
 windowed and full-screen viewers, then use the **Mac trackpad** on the same targets.
