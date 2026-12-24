@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use iroh::address_lookup::MemoryLookup;
@@ -393,6 +393,88 @@ fn parse_advert(advert: &str) -> Option<(Option<Os>, String)> {
 #[cfg(test)]
 mod tests;
 
+/// How long the relay has to be gone before the log warns. Relay connections often drop
+/// and return within a second, which peers don't notice.
+const RELAY_GRACE: Duration = Duration::from_secs(10);
+
+/// What to log as this machine gains and loses its relay.
+#[derive(Default)]
+struct RelayLog {
+    /// The relay we're reachable through, or last were.
+    last: Option<String>,
+    /// When it was lost, while it's gone.
+    lost: Option<Instant>,
+    /// Whether this loss has been warned about.
+    warned: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum RelayNote {
+    /// The first relay, or a different one from last time.
+    Reachable(String),
+    /// Back after a loss too short to warn about.
+    Blip(Duration),
+    /// Back after a loss that was warned about.
+    Back(String, Duration),
+    /// Still gone after [`RELAY_GRACE`].
+    Lost,
+}
+
+impl RelayLog {
+    /// The connected relay is now `up`.
+    fn update(&mut self, now: Instant, up: Option<&str>) -> Option<RelayNote> {
+        let Some(url) = up else {
+            // Not at startup, before the first relay connects: only when one is lost.
+            if self.last.is_some() && self.lost.is_none() {
+                self.lost = Some(now);
+            }
+            return None;
+        };
+        let gone = self.lost.take().map(|lost| now.duration_since(lost));
+        let warned = std::mem::take(&mut self.warned);
+        let changed = self.last.as_deref() != Some(url);
+        if changed {
+            self.last = Some(url.to_string());
+        }
+        match gone {
+            Some(gone) if warned => Some(RelayNote::Back(url.to_string(), gone)),
+            _ if changed => Some(RelayNote::Reachable(url.to_string())),
+            Some(gone) => Some(RelayNote::Blip(gone)),
+            None => None,
+        }
+    }
+
+    /// When to call [`RelayLog::overdue`], if the relay is gone and that isn't logged yet.
+    fn deadline(&self) -> Option<Instant> {
+        self.lost
+            .filter(|_| !self.warned)
+            .map(|lost| lost + RELAY_GRACE)
+    }
+
+    fn overdue(&mut self) -> RelayNote {
+        self.warned = true;
+        RelayNote::Lost
+    }
+}
+
+impl RelayNote {
+    fn log(&self) {
+        match self {
+            Self::Reachable(url) => {
+                tracing::info!("reachable from other networks via relay {url}");
+            }
+            Self::Blip(gone) => tracing::debug!("the relay connection was gone for {gone:.1?}"),
+            Self::Back(url, gone) => tracing::info!(
+                "reachable from other networks again via relay {url}, after {gone:.0?} without one"
+            ),
+            Self::Lost => tracing::warn!(
+                "no relay connection for {RELAY_GRACE:?}: paired devices on other networks can't \
+                 reach this one until it's back"
+            ),
+        }
+    }
+}
+
 /// Logs when this machine gains or loses its relay: without one, paired peers on other
 /// networks can't reach it. Wakes sleeping dialers when the relay comes back so off-LAN
 /// peers reconnect without waiting out backoff.
@@ -401,7 +483,7 @@ async fn log_relay_status(endpoint: Endpoint, shared: Arc<Shared>) {
     let mut relays = endpoint.home_relay_status();
     let closed = endpoint.closed();
     tokio::pin!(closed);
-    // The relay we're reachable through, once there is one.
+    let mut log = RelayLog::default();
     let mut current: Option<String> = None;
     loop {
         let up = relays
@@ -410,21 +492,17 @@ async fn log_relay_status(endpoint: Endpoint, shared: Arc<Shared>) {
             .find(|r| r.is_connected())
             .map(|r| r.url().to_string());
         if up != current {
-            match &up {
-                Some(url) => {
-                    tracing::info!("reachable from other networks via relay {url}");
-                    if let Some(hub) = shared.sessions.lock().unwrap().as_ref() {
-                        hub.wake_all();
-                    }
-                }
-                // Not at startup, before the first relay connects: only when one is lost.
-                None => tracing::warn!(
-                    "lost the relay connection: paired devices on other networks can't reach \
-                     this one until it's back"
-                ),
+            if let Some(note) = log.update(Instant::now(), up.as_deref()) {
+                note.log();
+            }
+            if up.is_some()
+                && let Some(hub) = shared.sessions.lock().unwrap().as_ref()
+            {
+                hub.wake_all();
             }
             current = up;
         }
+        let deadline = log.deadline();
         tokio::select! {
             _ = &mut closed => return,
             updated = relays.updated() => {
@@ -432,6 +510,8 @@ async fn log_relay_status(endpoint: Endpoint, shared: Arc<Shared>) {
                     return;
                 }
             }
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now).into()),
+                if deadline.is_some() => log.overdue().log(),
         }
     }
 }
