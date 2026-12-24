@@ -387,6 +387,7 @@ are the release checklist.
 - [ ] Unplug or replug a monitor while controlling the other machine
 - [ ] Kill the app while controlling the other machine: the cursor returns, no keys are stuck on either side
 - [ ] Bounce rapidly across the edge; switch while a button is held
+- [ ] While driving the Mac from Windows, hold Shift or drag while a Mac program types (dictation, voice control): the PC keeps control and nothing held is released. The Mac's own keyboard still takes control
 - [ ] A Windows PC with no physical mouse attached (cursor visibility)
 - [ ] Copy a large image or file on the clipboard while moving the mouse (input still has priority)
 

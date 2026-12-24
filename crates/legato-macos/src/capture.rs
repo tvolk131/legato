@@ -352,6 +352,11 @@ impl TapState {
 
     /// Tells `local_input` about the user's own input, with where the OS says it came
     /// from.
+    ///
+    /// Keys another program posts (dictation, voice control, text expanders) aren't the
+    /// user's hands, so they don't take control from a peer. Motion and clicks still do,
+    /// whoever posts them: they move the shared pointer, and the peer has to hear where.
+    /// So does scrolling, which scroll-smoothing tools post again as their own.
     fn local(&mut self, input: LocalInput, ty: CGEventType, ev: &CGEvent) {
         let int = |field| CGEvent::integer_value_field(Some(ev), field);
         let origin = Origin {
@@ -359,6 +364,11 @@ impl TapState {
             pid: Some(int(CGEventField::EventSourceUnixProcessID)),
             source_state: Some(int(CGEventField::EventSourceStateID)),
         };
+        // Events from real devices have no source process.
+        if is_key(ty) && origin.pid.is_some_and(|pid| pid != 0) {
+            tracing::debug!("a program posted a key, which doesn't take control: {origin:?}");
+            return;
+        }
         (self.local_input)(input, origin);
     }
 
@@ -408,6 +418,10 @@ impl TapState {
 }
 
 const CAPS_LOCK_KEYCODE: u16 = 57;
+
+fn is_key(ty: CGEventType) -> bool {
+    ty == CGEventType::KeyDown || ty == CGEventType::KeyUp || ty == CGEventType::FlagsChanged
+}
 
 /// What a tapped event is, for the log.
 fn event_name(ty: CGEventType) -> &'static str {
@@ -665,5 +679,102 @@ unsafe extern "C-unwind" fn tap_callback(
     match state.on_event(ty, ev) {
         Verdict::Pass => event.as_ptr(),
         Verdict::Swallow => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use legato_core::Layout;
+    use legato_core::controller::ControllerConfig;
+    use legato_proto::{Display, Rect, Screens};
+    use objc2_core_graphics::{CGMouseButton, CGScrollEventUnit};
+
+    use super::*;
+
+    const A_KEYCODE: u16 = 0;
+    const LEFT_SHIFT_KEYCODE: u16 = 56;
+    const PROGRAM: i64 = 4321;
+
+    /// What the tap reports as local input for an event that `pid` posted (0 for a real
+    /// device), and whether the event still reaches the Mac's apps. Nothing is posted.
+    fn reported(ty: CGEventType, ev: &CGEvent, pid: i64) -> (Vec<LocalInput>, Verdict) {
+        CGEvent::set_type(Some(ev), ty);
+        CGEvent::set_integer_value_field(Some(ev), CGEventField::EventSourceUnixProcessID, pid);
+        assert_eq!(
+            CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUnixProcessID),
+            pid
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (_commands, command_rx) = mpsc::channel();
+        let screens = Screens {
+            displays: vec![Display {
+                id: 1,
+                bounds: Rect::new(0.0, 0.0, 1512.0, 982.0),
+                pixel_scale: 2.0,
+                ui_scale: 1.0,
+                primary: true,
+                name: "Built-in".into(),
+            }],
+            native_per_desk: 1.0,
+        };
+        let mut state = TapState {
+            controller: Controller::new(ControllerConfig::default(), Layout::new(screens)),
+            sink: Box::new(|_| {}),
+            local_input: Box::new({
+                let seen = seen.clone();
+                move |input, _| seen.lock().unwrap().push(input)
+            }),
+            commands: command_rx,
+            out: Vec::new(),
+            applying: Vec::new(),
+            port: None,
+            report_timer: None,
+            report_timer_armed: false,
+            pin: None,
+            warped_to: None,
+            hidden: false,
+            flags: 0,
+        };
+        let verdict = state.on_event(ty, ev);
+        let seen = seen.lock().unwrap().clone();
+        (seen, verdict)
+    }
+
+    #[test]
+    fn only_keys_from_a_real_keyboard_count_as_local_input() {
+        for (ty, keycode) in [
+            (CGEventType::KeyDown, A_KEYCODE),
+            (CGEventType::KeyUp, A_KEYCODE),
+            (CGEventType::FlagsChanged, LEFT_SHIFT_KEYCODE),
+        ] {
+            let name = event_name(ty);
+            let ev = CGEvent::new_keyboard_event(None, keycode, true).unwrap();
+            let (seen, verdict) = reported(ty, &ev, 0);
+            assert_eq!(seen, [LocalInput::Other], "{name} from the keyboard");
+            assert_eq!(verdict, Verdict::Pass);
+
+            let (seen, verdict) = reported(ty, &ev, PROGRAM);
+            assert!(seen.is_empty(), "{name} from a program: {seen:?}");
+            assert_eq!(verdict, Verdict::Pass, "{name} still reaches the Mac");
+        }
+    }
+
+    #[test]
+    fn a_programs_pointer_input_and_scrolling_still_count_as_local_input() {
+        let at = CGPoint::new(10.0, 10.0);
+        for ty in [
+            CGEventType::MouseMoved,
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+        ] {
+            let ev = CGEvent::new_mouse_event(None, ty, at, CGMouseButton::Left).unwrap();
+            let (seen, _) = reported(ty, &ev, PROGRAM);
+            assert_eq!(seen.len(), 1, "{}", event_name(ty));
+        }
+        let ev = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, 1, 0, 0);
+        let (seen, _) = reported(CGEventType::ScrollWheel, &ev.unwrap(), PROGRAM);
+        assert_eq!(seen, [LocalInput::Other]);
     }
 }
