@@ -1294,3 +1294,37 @@ async fn incoming_files_enforce_stall_timeout_and_concurrency_limit() {
         task.await.unwrap().unwrap();
     }
 }
+
+#[test]
+fn relay_drops_are_only_warned_about_when_they_last() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut log = RelayLog::default();
+    // Nothing is lost before the first relay connects.
+    assert_eq!(log.update(at(0), None), None);
+    assert_eq!(log.deadline(), None);
+    let reachable = |url: &str| Some(RelayNote::Reachable(url.into()));
+    assert_eq!(log.update(at(100), Some("a")), reachable("a"));
+
+    // A blip: back on the same relay before the grace period is over.
+    assert_eq!(log.update(at(1_000), None), None);
+    assert_eq!(log.deadline(), Some(at(1_000) + RELAY_GRACE));
+    let blip = RelayNote::Blip(Duration::from_millis(125));
+    assert_eq!(log.update(at(1_125), Some("a")), Some(blip));
+    assert_eq!(log.deadline(), None);
+
+    // A quick move to another relay is worth knowing.
+    assert_eq!(log.update(at(2_000), None), None);
+    assert_eq!(log.update(at(2_100), Some("b")), reachable("b"));
+
+    // A real outage is warned about once, and its end says how long it lasted.
+    assert_eq!(log.update(at(5_000), None), None);
+    assert_eq!(log.overdue(), RelayNote::Lost);
+    assert_eq!(log.deadline(), None);
+    let back = RelayNote::Back("b".into(), Duration::from_secs(60));
+    assert_eq!(log.update(at(65_000), Some("b")), Some(back));
+
+    // The next loss gets its own grace period.
+    assert_eq!(log.update(at(70_000), None), None);
+    assert_eq!(log.deadline(), Some(at(70_000) + RELAY_GRACE));
+}
