@@ -1,5 +1,6 @@
 //! Native audio I/O. Opening a stream is explicit and independent of display
-//! sharing. The caller owns permission prompts, routing policy and resampling.
+//! sharing. The caller owns permission prompts and routing policy. Run
+//! [stream] encoding, resampling and mixing on a separate worker.
 //!
 //! Callbacks run on an audio thread. They must return promptly, without waiting
 //! for the network or touching the UI. The sample rate is in Hz and the frames
@@ -7,6 +8,7 @@
 
 #[cfg(target_os = "macos")]
 pub mod mac;
+pub mod stream;
 #[cfg(windows)]
 pub mod win;
 
@@ -20,7 +22,6 @@ use anyhow::Result;
 pub type Frame = [f32; 2];
 
 // A bad sample from a device or mixer must not propagate to other streams.
-#[cfg(any(windows, target_os = "macos", test))]
 fn normalize(frames: &mut [Frame]) {
     for value in frames.as_flattened_mut() {
         *value = if value.is_finite() {
