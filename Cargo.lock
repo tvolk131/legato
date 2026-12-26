@@ -3131,6 +3131,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "legato-audio"
+version = "0.3.0-alpha.35"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "legato-cli"
 version = "0.3.0-alpha.35"
 dependencies = [
