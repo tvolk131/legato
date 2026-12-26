@@ -46,9 +46,9 @@ impl VersionRange {
 pub const SUPPORTED: &[VersionRange] = &[
     VersionRange::exact(INPUT, 2),
     VersionRange::v1(LAYOUT),
-    VersionRange::v1(CLIPBOARD),
+    VersionRange::exact(CLIPBOARD, 2),
     VersionRange::v1(FILES),
-    VersionRange::v1(DISPLAY),
+    VersionRange::exact(DISPLAY, 2),
     VersionRange::v1(AUDIO),
 ];
 
@@ -157,7 +157,7 @@ mod tests {
             VersionRange::v1(Feature(500)),
             VersionRange {
                 feature: DISPLAY,
-                min: 2,
+                min: 3,
                 max: 3,
             },
             VersionRange::v1(FILES),
@@ -176,6 +176,23 @@ mod tests {
         }
         assert!(n.allows_file(FilePurpose::Drop));
         assert!(!n.allows_file(FilePurpose::Clipboard));
+    }
+
+    #[test]
+    fn generationless_clipboard_and_display_are_independently_disabled() {
+        for legacy in [CLIPBOARD, DISPLAY] {
+            let mut offers = SUPPORTED.to_vec();
+            *offers.iter_mut().find(|r| r.feature == legacy).unwrap() = VersionRange::v1(legacy);
+            let n = negotiate(&offers).unwrap();
+            assert!(!n.supports(legacy));
+            for feature in [DISPLAY, CLIPBOARD] {
+                if feature != legacy {
+                    assert_eq!(n.version(feature), Some(2));
+                }
+            }
+            assert!(n.allows_file(FilePurpose::Send));
+            assert_eq!(n.allows_file(FilePurpose::Clipboard), legacy != CLIPBOARD);
+        }
     }
 
     #[test]

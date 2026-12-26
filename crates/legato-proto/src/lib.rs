@@ -229,13 +229,14 @@ pub enum Control {
     /// (placing the sender at the negated offset) unless it has its own arrangement.
     Placement { offset: Option<Point> },
     /// The sender's control-mode setting, shared so every machine agrees. The newer one
-    /// (by `updated_at`, seconds since the Unix epoch) wins.
+    /// (by `updated_at`, seconds since the Unix epoch) wins. Equal timestamps
+    /// use the same total order on all peers: Some beats None, then larger ID wins.
     ControlMode(ControlMode),
     /// Virtual monitor mode, viewer → Mac: add a display of this many pixels and stream it
     /// to me.
     ExtendRequest {
         request: ExtendRequest,
-        /// Chosen by the viewer, fresh each time it opens a display.
+        /// Nonzero and strictly increasing per connection, chosen by the viewer.
         generation: u64,
     },
     /// Mac → viewer: the display exists at `bounds` (the Mac's native coordinates);
@@ -245,18 +246,25 @@ pub enum Control {
     /// pointer motion. Reliable delivery also handles a stationary pointer.
     CursorShape { generation: u64, shape: CursorShape },
     /// Either side: stop showing the extra display. `reason` is shown if it isn't empty.
-    ExtendStop { reason: String },
+    ExtendStop { generation: u64, reason: String },
     /// Viewer → Mac: send a keyframe on this video track (the viewer started, or lost
     /// its place).
-    Keyframe { track: u8 },
+    Keyframe { generation: u64, track: u8 },
     /// Viewer → Mac: change the extra display's size or frame rate (the viewer's window
     /// was resized, or went full screen).
-    ExtendResize(ExtendRequest),
+    ExtendResize {
+        generation: u64,
+        request: ExtendRequest,
+    },
     /// Viewer → Mac: move the extra display in the Mac's arrangement, to this top-left
     /// corner in the Mac's native coordinates, so it matches where it's shown. `picture`
     /// is where it's shown: its rect in the viewer's native coordinates, so the pointer
     /// can cross the display's edges onto the viewer's screens beside it.
-    ExtendArrange { origin: Point, picture: Rect },
+    ExtendArrange {
+        generation: u64,
+        origin: Point,
+        picture: Rect,
+    },
     /// The sender's Caps Lock is `on`, as of its change number `clock`: connected
     /// machines share one Caps Lock, and the newest change wins.
     CapsLock { on: bool, clock: u64 },
@@ -296,9 +304,12 @@ pub struct ControlMode {
 /// Tags for bulk transfers on their own unidirectional streams.
 /// Tag 2 is retired; files now use acknowledged bidirectional streams.
 pub mod blob {
-    /// A [`super::ClipboardContent`].
+    /// Little-endian u64 copy generation, little-endian u64 byte count,
+    /// then a [`super::ClipboardContent`]. Clipboard files share this counter
+    /// through [`super::FileHeader::batch`].
     pub const CLIPBOARD: u8 = 1;
-    /// A stream of H.264 frames: a [`super::video_track`] byte, then each frame as a
+    /// A [`super::video_track`] byte, little-endian u64 viewer generation,
+    /// then each H.264 frame as a
     /// [`super::VideoFrameHeader`] and its bytes.
     pub const VIDEO: u8 = 3;
 }
@@ -371,7 +382,8 @@ pub enum ClipboardContent {
 /// Describes a file or directory sent on its own bidirectional stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileHeader {
-    /// Groups files sent together (one drop or paste).
+    /// Groups files sent together (one drop or paste). For clipboard files,
+    /// this is the nonzero, strictly increasing copy number shared with blobs.
     pub batch: u64,
     /// Path relative to the batch root, with `/` separators (folders keep their shape).
     pub name: String,
@@ -628,21 +640,29 @@ mod tests {
                 bounds: Rect::new(-1920.0, 0.0, 1920.0, 1080.0),
             },
             Control::ExtendStop {
+                generation: 41,
                 reason: "closed".into(),
             },
-            Control::Keyframe { track: 1 },
-            Control::ExtendResize(ExtendRequest {
-                width: 2560,
-                height: 1440,
-                hidpi: true,
-                stream_width: 0,
-                stream_height: 0,
-                moving_width: 0,
-                moving_height: 0,
-                fps: 120,
-                bitrate: 30_000_000,
-            }),
+            Control::Keyframe {
+                generation: 41,
+                track: 1,
+            },
+            Control::ExtendResize {
+                generation: 41,
+                request: ExtendRequest {
+                    width: 2560,
+                    height: 1440,
+                    hidpi: true,
+                    stream_width: 0,
+                    stream_height: 0,
+                    moving_width: 0,
+                    moving_height: 0,
+                    fps: 120,
+                    bitrate: 30_000_000,
+                },
+            },
             Control::ExtendArrange {
+                generation: 41,
                 origin: Point::new(-96.0, -1080.0),
                 picture: Rect::new(0.0, 0.0, 3840.0, 2160.0),
             },
@@ -671,8 +691,13 @@ mod tests {
             [6, 0, 0, 0, 1, 0, 2, 0, 2, 0]
         );
         assert_eq!(
-            Control::Keyframe { track: 1 }.encode(agreed()).unwrap(),
-            [7, 0, 0, 0, 5, 0, 1, 0, 5, 0, 1]
+            Control::Keyframe {
+                generation: 41,
+                track: 1
+            }
+            .encode(agreed())
+            .unwrap(),
+            [8, 0, 0, 0, 5, 0, 2, 0, 5, 0, 41, 1]
         );
     }
 
@@ -682,7 +707,14 @@ mod tests {
             &postcard::to_stdvec(&features::SUPPORTED[..2]).unwrap(),
         )
         .unwrap();
-        assert!(Control::Keyframe { track: 0 }.encode(n).is_err());
+        assert!(
+            Control::Keyframe {
+                generation: 41,
+                track: 0
+            }
+            .encode(n)
+            .is_err()
+        );
         for feature in [5, 99] {
             assert_eq!(
                 Control::decode(&[feature, 0, 1, 0, 5, 0, 255, 255], n).unwrap(),
@@ -700,6 +732,7 @@ mod tests {
         }
         assert!(
             Control::ExtendStop {
+                generation: 41,
                 reason: "x".repeat(MAX_FRAME_LEN)
             }
             .encode(agreed())

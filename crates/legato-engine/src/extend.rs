@@ -20,6 +20,9 @@ pub type ViewerFrame = Arc<Picture>;
 
 #[derive(Debug)]
 pub struct Picture {
+    /// Distinguishes a first frame after reopen even when the watch
+    /// channel coalesces the old viewer's final empty update.
+    pub generation: u64,
     pub uploads: Uploads,
     pub nv12: legato_screen::Nv12,
     /// When decoding finished, so the viewer can tell how long it took to show.
@@ -473,6 +476,7 @@ mod host {
     async fn send_track(
         session: Arc<Session>,
         stream: Arc<DisplayStream>,
+        generation: u64,
         track: u8,
         mut frames: queue::Receiver,
     ) {
@@ -484,7 +488,7 @@ mod host {
                 queue::while_sending(|b| stream.set_backlogged(track, b), async {
                     let sender = match &mut video {
                         Some(sender) => sender,
-                        None => video.insert(session.open_video(track).await?),
+                        None => video.insert(session.open_video(generation, track).await?),
                     };
                     sender
                         .send(&VideoFrame {
@@ -565,12 +569,14 @@ mod host {
                 tokio::spawn(send_track(
                     session.clone(),
                     stream.clone(),
+                    generation,
                     video_track::SHARP,
                     sharp_rx,
                 )),
                 tokio::spawn(send_track(
                     session.clone(),
                     stream.clone(),
+                    generation,
                     video_track::MOVING,
                     moving_rx,
                 )),
@@ -708,6 +714,7 @@ mod viewer {
     /// the viewer when they're the newest of any track.
     pub(crate) fn decode(mut video: IncomingVideo, session: Arc<Session>, showing: Arc<Showing>) {
         let track = video.track;
+        let generation = video.generation;
         // Bounded, so a slow decoder slows the stream down (and the Mac skips pictures)
         // rather than falling ever further behind.
         let (tx, mut rx) = mpsc::channel::<(VideoFrame, Instant)>(4);
@@ -744,6 +751,7 @@ mod viewer {
                     Err(e) => {
                         showing.when_open(|| {
                             session.send(Control::ExtendStop {
+                                generation,
                                 reason: format!("{e:#}"),
                             });
                         });
@@ -769,6 +777,7 @@ mod viewer {
                             let outputs = pictures.len() as u32;
                             if let Some(nv12) = pictures.into_iter().last() {
                                 let picture = Picture {
+                                    generation,
                                     uploads: showing.uploads.clone(),
                                     nv12,
                                     decoded_at,
@@ -797,6 +806,7 @@ mod viewer {
                             if let Err(reset) = decoder.reset_after_error(&e) {
                                 showing.when_open(|| {
                                     session.send(Control::ExtendStop {
+                                        generation,
                                         reason: format!(
                                             "couldn't restart video decoding: {reset:#}"
                                         ),
@@ -805,7 +815,7 @@ mod viewer {
                                 break;
                             }
                             showing.when_open(|| {
-                                session.send(Control::Keyframe { track });
+                                session.send(Control::Keyframe { generation, track });
                             });
                         }
                     }
@@ -835,17 +845,22 @@ pub(crate) struct Viewing {
 }
 
 impl Viewing {
+    pub(crate) fn next_generation() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn new(
         peer: legato_net::EndpointId,
+        generation: u64,
         frames: watch::Sender<Option<ViewerFrame>>,
         stats: watch::Sender<Option<ViewerStats>>,
         cursor: watch::Sender<CursorShape>,
     ) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         cursor.send_replace(CursorShape::Arrow);
         Self {
             peer,
-            generation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            generation,
             showing: Arc::new(Showing::new(frames, stats, cursor)),
             bounds: None,
             area: None,

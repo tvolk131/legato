@@ -17,6 +17,7 @@ fn ms(n: u64) -> Duration {
 
 fn picture(width: u32) -> Picture {
     Picture {
+        generation: 1,
         uploads: Default::default(),
         nv12: legato_screen::Nv12 {
             width,
@@ -49,6 +50,7 @@ impl Outputs {
     fn viewer(&self, peer: u8) -> Viewing {
         Viewing::new(
             iroh::SecretKey::from_bytes(&[peer; 32]).public(),
+            Viewing::next_generation(),
             self.frames.clone(),
             self.stats.clone(),
             self.cursor.clone(),
@@ -191,8 +193,12 @@ async fn late_worker_cannot_publish_clear_stats_or_send_controls_after_close_or_
             showing.show(SHARP, ms(100), frame);
             publish_stats(&showing);
             for msg in [
-                Control::Keyframe { track: SHARP },
+                Control::Keyframe {
+                    generation: 1,
+                    track: SHARP,
+                },
                 Control::ExtendStop {
+                    generation: 1,
                     reason: "old decoder failed".into(),
                 },
             ] {

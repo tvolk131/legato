@@ -514,6 +514,7 @@ impl Controller {
                     self.report_waiting = None;
                 }
                 self.pointer_seq.remove(&peer);
+                self.remaps.remove(&peer);
                 Verdict::Pass
             }
             Event::PeerEntered { peer, seq } => {

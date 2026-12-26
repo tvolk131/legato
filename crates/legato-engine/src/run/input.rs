@@ -3,14 +3,14 @@
 
 use std::time::Instant;
 
+use legato_core::MachineId;
 use legato_core::{Inject, Receiver, ReceiverConfig};
-use legato_net::EndpointId;
 use legato_proto::{Control, Datagram};
 
 pub(super) struct InputReceiver {
     pub(super) receiver: Receiver,
     // Retained after local activity so SendYield goes back to the correct peer.
-    pub(super) driver: Option<EndpointId>,
+    pub(super) driver: Option<MachineId>,
 }
 
 impl InputReceiver {
@@ -23,7 +23,7 @@ impl InputReceiver {
 
     pub(super) fn control(
         &mut self,
-        peer: EndpointId,
+        peer: MachineId,
         now: Instant,
         msg: Control,
         out: &mut Vec<Inject>,
@@ -39,7 +39,7 @@ impl InputReceiver {
     /// Returns whether the packet belongs to the driver (for motion diagnostics).
     pub(super) fn datagram(
         &mut self,
-        peer: EndpointId,
+        peer: MachineId,
         msg: Datagram,
         out: &mut Vec<Inject>,
     ) -> bool {
@@ -50,7 +50,15 @@ impl InputReceiver {
         true
     }
 
-    pub(super) fn disconnected(&mut self, peer: EndpointId, out: &mut Vec<Inject>) {
+    /// Local capture reports the session it observed. A delayed event for a
+    /// prior driver must not yield the replacement connection.
+    pub(super) fn local_activity(&mut self, owner: MachineId, out: &mut Vec<Inject>) {
+        if self.driver == Some(owner) {
+            self.receiver.local_activity(out);
+        }
+    }
+
+    pub(super) fn disconnected(&mut self, peer: MachineId, out: &mut Vec<Inject>) {
         if self.driver == Some(peer) {
             self.receiver.disconnected(out);
             self.driver = None;
@@ -63,11 +71,11 @@ mod tests {
     use super::*;
     use legato_proto::{Button, Point};
 
-    fn peer(n: u8) -> EndpointId {
-        iroh::SecretKey::from_bytes(&[n; 32]).public()
+    fn peer(n: u8) -> MachineId {
+        MachineId(n.into())
     }
 
-    fn enter(input: &mut InputReceiver, peer: EndpointId, seq: u32, out: &mut Vec<Inject>) {
+    fn enter(input: &mut InputReceiver, peer: MachineId, seq: u32, out: &mut Vec<Inject>) {
         input.control(
             peer,
             Instant::now(),
@@ -87,6 +95,42 @@ mod tests {
             seq,
             pos: Point::new(10.0, 20.0),
         }
+    }
+
+    #[test]
+    fn a_reconnect_cannot_inherit_or_yield_the_previous_visit() {
+        let mut input = InputReceiver::new(Default::default());
+        let mut out = Vec::new();
+        let (old, replacement) = (MachineId(1), MachineId(2));
+        enter(&mut input, old, 1, &mut out);
+        input.control(
+            old,
+            Instant::now(),
+            Control::Key {
+                usage: 4,
+                down: true,
+            },
+            &mut out,
+        );
+        out.clear();
+        input.disconnected(old, &mut out);
+        assert_eq!(
+            out,
+            [Inject::Key {
+                usage: 4,
+                down: false,
+                repeat: false
+            }]
+        );
+        enter(&mut input, replacement, 1, &mut out);
+        out.clear();
+        input.local_activity(old, &mut out);
+        input.disconnected(old, &mut out);
+        input.control(old, Instant::now(), Control::Leave, &mut out);
+        assert!(!input.datagram(old, motion(1, 5), &mut out));
+        assert!(input.receiver.is_controlled() && out.is_empty());
+        input.local_activity(replacement, &mut out);
+        assert!(out.contains(&Inject::SendYield));
     }
 
     #[test]

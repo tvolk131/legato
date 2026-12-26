@@ -355,6 +355,26 @@ impl Net {
         )
     }
 
+    /// Bind an asynchronous command to the current connection. A replacement
+    /// for the same paired endpoint must not inherit the command.
+    pub fn session(&self, peer: EndpointId) -> Option<Arc<Session>> {
+        let sessions = self.shared.sessions.lock().unwrap();
+        sessions
+            .as_ref()?
+            .active
+            .get(&peer)
+            .filter(|s| s.is_active())
+            .cloned()
+    }
+
+    /// A local copy or a change to clipboard sharing supersedes any incoming
+    /// transfer that had already announced itself.
+    pub fn invalidate_clipboard(&self) {
+        if let Some(hub) = self.shared.sessions.lock().unwrap().as_ref() {
+            hub.clipboard.invalidate();
+        }
+    }
+
     /// Stops all sessions (reconnecting stops too). Pairing keeps working.
     pub fn stop_sessions(&self) {
         if let Some(hub) = self.shared.sessions.lock().unwrap().take() {

@@ -270,8 +270,11 @@ async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_stream
         let session = next_connected(&mut events).await;
         assert_eq!(session.features.version(INPUT), Some(2));
         assert!(!session.features.supports(DISPLAY));
-        assert!(!session.send(Control::Keyframe { track: 0 }));
-        assert!(session.open_video(0).await.is_err());
+        assert!(!session.send(Control::Keyframe {
+            generation: 77,
+            track: 0
+        }));
+        assert!(session.open_video(77, 0).await.is_err());
         let file = FileHeader {
             batch: 1,
             count: 1,
@@ -475,7 +478,9 @@ async fn blobs_and_files_arrive_intact() {
         .unwrap()
         .unwrap()
     {
-        SessionEvent::Blob { tag, data, peer } => {
+        SessionEvent::Blob {
+            tag, data, peer, ..
+        } => {
             assert_eq!(peer, a.id());
             assert_eq!(tag, legato_proto::blob::CLIPBOARD);
             assert_eq!(data, blob);
@@ -541,7 +546,7 @@ async fn video_frames_arrive_in_order() {
         let frames = frames.clone();
         tokio::spawn(async move {
             let mut video = a_session
-                .open_video(legato_proto::video_track::MOVING)
+                .open_video(77, legato_proto::video_track::MOVING)
                 .await
                 .unwrap();
             for f in &frames {
@@ -558,6 +563,7 @@ async fn video_frames_arrive_in_order() {
         SessionEvent::Video { peer, video } => {
             assert_eq!(peer, a.id());
             assert_eq!(video.track, legato_proto::video_track::MOVING);
+            assert_eq!(video.generation, 77);
             video
         }
         other => panic!("unexpected {other:?}"),
@@ -864,7 +870,7 @@ async fn pairing_again_keeps_the_running_session() {
 }
 
 #[tokio::test]
-async fn buffered_clipboard_cannot_publish_after_input_only_reconnect() {
+async fn buffered_events_cannot_publish_after_input_only_reconnect() {
     use legato_proto::features::*;
 
     let (dialer, listener, mut events) = raw_peer().await;
@@ -873,13 +879,11 @@ async fn buffered_clipboard_cannot_publish_after_input_only_reconnect() {
         crate::framing::write_frame(&mut send, &SUPPORTED)
             .await
             .unwrap();
-        let reader = session::BulkEvents {
-            shared: listener.shared.clone(),
-            session: next_connected(&mut events).await,
-        };
+        let reader = next_connected(&mut events).await;
         let clipboard = || SessionEvent::Blob {
             peer: dialer.id(),
             tag: legato_proto::blob::CLIPBOARD,
+            generation: 1,
             data: vec![42],
         };
         reader.publish(clipboard());
@@ -897,11 +901,71 @@ async fn buffered_clipboard_cannot_publish_after_input_only_reconnect() {
         assert_matches!(events.recv().await, Some(SessionEvent::Disconnected { .. }));
         let current = next_connected(&mut events).await;
         assert!(!current.features.supports(CLIPBOARD));
+        assert!(!reader.is_active());
+        assert!(current.is_active());
         reader.publish(delayed);
+        reader.publish(SessionEvent::Control {
+            peer: dialer.id(),
+            msg: Control::Leave,
+        });
+        reader.publish(SessionEvent::Datagram {
+            peer: dialer.id(),
+            msg: legato_proto::Datagram::Pointer {
+                seq: 1,
+                pos: legato_proto::Point::default(),
+            },
+        });
+        reader.publish(SessionEvent::PathChanged {
+            peer: dialer.id(),
+            path: None,
+        });
         assert_matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn stale_handshakes_cannot_replace_a_session_or_report_issues() {
+    use legato_proto::features::SUPPORTED;
+
+    for restart in [false, true] {
+        let (dialer, listener, mut events) = raw_peer().await;
+        timeout(Duration::from_secs(10), async {
+            let (old, mut delayed, _recv) = greet(&dialer, &listener).await;
+            if restart {
+                events = listener.start_sessions(hello(&listener));
+            }
+            let (bad, mut incompatible, _recv) = greet(&dialer, &listener).await;
+            let (_new, mut send, _recv) = greet(&dialer, &listener).await;
+            crate::framing::write_frame(&mut send, &SUPPORTED)
+                .await
+                .unwrap();
+            let live = next_connected(&mut events).await;
+            crate::framing::write_frame(&mut delayed, &SUPPORTED)
+                .await
+                .unwrap();
+            old.closed().await;
+            crate::framing::write_frame(&mut incompatible, &SUPPORTED[1..].to_vec())
+                .await
+                .unwrap();
+            incompatible.finish().unwrap();
+            bad.closed().await;
+            send.write_all(&Control::Leave.encode(live.features).unwrap())
+                .await
+                .unwrap();
+            assert_matches!(
+                events.recv().await,
+                Some(SessionEvent::Control {
+                    msg: Control::Leave,
+                    ..
+                })
+            );
+            assert!(live.is_active());
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -920,7 +984,7 @@ async fn a_replaced_session_is_reported_disconnected_before_the_new_one() {
     let shared = dialer.shared.clone();
     let endpoint = shared.endpoint.get().unwrap().clone();
     tokio::spawn(async move {
-        let _ = session::dial(&shared, &endpoint, peer).await;
+        let _ = session::dial(&shared, &endpoint, peer, None).await;
     });
     // Whichever side registers the new connection first closes the old one itself (and
     // used to report nothing); the other may see the old one closed by its peer first.
@@ -1121,6 +1185,7 @@ async fn truncated_blob_is_rejected_without_dropping_the_session() {
     send.write_all(&[legato_proto::blob::CLIPBOARD])
         .await
         .unwrap();
+    send.write_all(&1u64.to_le_bytes()).await.unwrap();
     send.write_all(&100u64.to_le_bytes()).await.unwrap();
     send.write_all(b"short").await.unwrap();
     send.finish().unwrap();
@@ -1138,26 +1203,102 @@ async fn truncated_blob_is_rejected_without_dropping_the_session() {
     );
 }
 
+#[test]
+fn clipboard_orders_blobs_and_file_batches_across_local_edits_and_reconnects() {
+    let a = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let b = iroh::SecretKey::from_bytes(&[2; 32]).public();
+    let order = session::ClipboardOrder::default();
+    assert!(order.begin(a, 10, true));
+    assert!(order.begin(a, 10, true), "same batch");
+    assert!(order.begin(a, 11, false));
+    assert!(!order.current(a, 10));
+    assert!(!order.begin(a, 10, true), "late file header");
+    assert!(!order.begin(a, 11, false), "duplicate blob");
+    assert!(order.begin(b, 1, true), "independent counter");
+    assert!(!order.current(a, 11));
+    assert!(order.current(b, 1));
+    order.invalidate(); // local copy or disabling sharing
+    assert!(!order.current(b, 1));
+    assert!(!order.begin(b, 1, true));
+    assert!(!order.begin(a, 10, false));
+    assert!(order.begin(b, 2, true));
+    order.cancel(b, 2);
+    assert!(!order.current(b, 2));
+    assert!(!order.begin(b, 2, true), "late header after cancellation");
+    assert!(order.begin(b, 3, true));
+    order.disconnected(a);
+    assert!(order.current(b, 3));
+    assert!(order.begin(a, 1, false), "counter can restart on reconnect");
+    assert!(!order.current(b, 3));
+    order.disconnected(a);
+    assert!(!order.current(a, 1));
+}
+
+#[tokio::test]
+async fn a_stalled_blob_cannot_overwrite_a_newer_copy_or_a_local_edit() {
+    let (a, b) = (
+        node("copy-a", Os::Windows).await,
+        node("copy-b", Os::MacOs).await,
+    );
+    let [(_ae, sender), (mut events, receiver)] = connect(&a, &b).await;
+    timeout(Duration::from_secs(10), async {
+        for generation in [1u64, 3] {
+            let mut slow = sender.conn.open_uni().await.unwrap();
+            slow.write_all(&[legato_proto::blob::CLIPBOARD]).await.unwrap();
+            slow.write_all(&generation.to_le_bytes()).await.unwrap();
+            slow.write_all(&3u64.to_le_bytes()).await.unwrap();
+            while !receiver.current_copy(generation) {
+                tokio::task::yield_now().await;
+            }
+            if generation == 1 {
+                let mut fast = sender.conn.open_uni().await.unwrap();
+                fast.write_all(&[legato_proto::blob::CLIPBOARD]).await.unwrap();
+                fast.write_all(&2u64.to_le_bytes()).await.unwrap();
+                fast.write_all(&3u64.to_le_bytes()).await.unwrap();
+                fast.write_all(b"new").await.unwrap();
+                fast.finish().unwrap();
+                assert_matches!(events.recv().await, Some(SessionEvent::Blob { generation: 2, data, .. }) if data == b"new");
+            } else {
+                b.invalidate_clipboard();
+            }
+            assert!(!receiver.current_copy(generation));
+            slow.write_all(b"old").await.unwrap();
+            slow.finish().unwrap();
+            slow.stopped().await.unwrap();
+        }
+        assert_quiet(&mut events, Duration::from_millis(100)).await;
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn superseded_clipboard_blob_is_replaced_by_newest() {
     let (a, b) = (
         node("blob-latest-a", Os::Windows).await,
         node("blob-latest-b", Os::MacOs).await,
     );
-    let [(_ae, a_session), (mut be, _b_session)] = connect(&a, &b).await;
+    let [(_ae, a_session), (mut be, receiver)] = connect(&a, &b).await;
 
     // Occupy all receiver blob slots so the next blob stays in flight long enough to be
     // superseded deterministically.
     let mut blockers = Vec::new();
-    for _ in 0..session::MAX_CONCURRENT_BLOBS {
+    for index in 0..session::MAX_CONCURRENT_BLOBS {
         let mut send = a_session.conn.open_uni().await.unwrap();
         send.write_all(&[legato_proto::blob::CLIPBOARD])
             .await
             .unwrap();
+        send.write_all(&(index as u64 + 1).to_le_bytes())
+            .await
+            .unwrap();
         send.write_all(&100u64.to_le_bytes()).await.unwrap();
         blockers.push(send);
+        timeout(Duration::from_secs(5), async {
+            while !receiver.current_copy(index as u64 + 1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
 
     // Queue a large stale payload (exceeding the initial QUIC stream window so it remains
     // in flight), then supersede it twice before unblocking the receiver.
@@ -1598,4 +1739,9 @@ async fn only_mutually_selected_peers_can_exchange_audio_alongside_input() {
     })
     .await
     .unwrap();
+    // A retained worker handle cannot send through a retired connection.
+    a.stop_sessions();
+    assert!(ab.is_closed());
+    assert!(!ab.send(Control::Audio(Signal::Started(id))));
+    assert!(ab.send_audio(header, &[7; 300]).is_err());
 }

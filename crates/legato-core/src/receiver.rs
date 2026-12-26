@@ -178,7 +178,7 @@ impl Receiver {
             | Control::CursorShape { .. }
             | Control::ExtendStop { .. }
             | Control::Keyframe { .. }
-            | Control::ExtendResize(_)
+            | Control::ExtendResize { .. }
             | Control::ExtendArrange { .. }
             | Control::CapsLock { .. } => {}
         }

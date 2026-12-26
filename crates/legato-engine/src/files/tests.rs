@@ -67,6 +67,7 @@ fn colliding_files_and_nested_directories_keep_their_contents_and_shape() {
             .unwrap();
         saved.push(destination.path);
         received = inbox.finished(&IncomingInfo {
+            session: Default::default(),
             from: peer(1),
             generation: inbox.batches[&(peer(1), h.batch)].generation,
             header: h,
@@ -147,6 +148,7 @@ fn batch_ids_are_scoped_to_the_sender_for_downloads_and_clipboard() {
         for (from, path) in [(peer(1), a.path), (peer(2), b.path)] {
             let received = inbox
                 .finished(&IncomingInfo {
+                    session: Default::default(),
                     from,
                     generation: inbox.batches[&(from, h.batch)].generation,
                     header: h.clone(),
@@ -617,6 +619,7 @@ fn a_reconnected_batch_ignores_old_completions_and_refuses_duplicate_indices() {
     let h = header("a.txt", 1, 2);
     drop(inbox.reserve(from, &h).unwrap());
     let old = IncomingInfo {
+        session: Default::default(),
         from,
         header: h.clone(),
         generation: inbox.batches[&(from, 1)].generation,
