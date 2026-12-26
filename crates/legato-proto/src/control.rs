@@ -4,7 +4,8 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::features::{DISPLAY, FILES, Feature, INPUT, LAYOUT, Negotiated};
+use crate::audio::Signal;
+use crate::features::{AUDIO, DISPLAY, FILES, Feature, INPUT, LAYOUT, Negotiated};
 use crate::{Control, DecodeError, MAX_FRAME_LEN};
 
 impl Control {
@@ -19,6 +20,7 @@ impl Control {
             | Self::CapsLock { .. }
             | Self::ControlMode(_) => INPUT,
             Self::Screens(_) | Self::Placement { .. } => LAYOUT,
+            Self::Audio(_) => AUDIO,
             Self::FileCancel { .. } => FILES,
             Self::ExtendRequest { .. }
             | Self::Extended { .. }
@@ -51,6 +53,10 @@ impl Control {
             Self::ControlMode(mode) => header.frame(8, mode),
             Self::Screens(screens) => header.frame(1, screens),
             Self::Placement { offset } => header.frame(2, offset),
+            Self::Audio(Signal::Offer(id)) => header.frame(1, id),
+            Self::Audio(Signal::Accept(id)) => header.frame(2, id),
+            Self::Audio(Signal::Started(id)) => header.frame(3, id),
+            Self::Audio(Signal::Stop(id)) => header.frame(4, id),
             Self::FileCancel { batch } => header.frame(1, batch),
             Self::ExtendRequest {
                 request,
@@ -115,6 +121,10 @@ impl Control {
             (LAYOUT, 2) => Self::Placement {
                 offset: fields(body)?,
             },
+            (AUDIO, 1) => Self::Audio(Signal::Offer(fields(body)?)),
+            (AUDIO, 2) => Self::Audio(Signal::Accept(fields(body)?)),
+            (AUDIO, 3) => Self::Audio(Signal::Started(fields(body)?)),
+            (AUDIO, 4) => Self::Audio(Signal::Stop(fields(body)?)),
             (FILES, 1) => Self::FileCancel {
                 batch: fields(body)?,
             },

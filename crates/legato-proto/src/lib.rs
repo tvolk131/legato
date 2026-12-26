@@ -4,7 +4,7 @@
 //! - one bidirectional **control stream** carrying a [`Greeting`], feature ranges
 //!   and length-prefixed [`Control`] messages (reliable, ordered),
 //! - unreliable **datagrams** carrying [`Datagram`]s (pointer motion, where only the
-//!   newest position matters),
+//!   newest position matters) and optional [audio] packets,
 //! - unidirectional streams for clipboard contents and each video track, and
 //! - one bidirectional stream per file or directory, acknowledged after saving.
 //!
@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod audio;
 mod control;
 pub mod features;
 
@@ -186,6 +187,8 @@ pub enum Scroll {
 /// meaning. The codec in `control` assigns IDs within each feature.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Control {
+    /// Session-local audio signaling, consumed before input dispatch.
+    Audio(audio::Signal),
     /// The sender abandoned this file batch; preserve completed files, discard partials.
     FileCancel {
         batch: u64,

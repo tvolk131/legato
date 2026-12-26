@@ -13,8 +13,7 @@ pub const LAYOUT: Feature = Feature(2);
 pub const CLIPBOARD: Feature = Feature(3);
 pub const FILES: Feature = Feature(4);
 pub const DISPLAY: Feature = Feature(5);
-/// Reserved until end-to-end routing is implemented. Do not advertise just
-/// because the OS can capture or play audio.
+/// Only offered to explicitly selected peers for the current sharing run.
 pub const AUDIO: Feature = Feature(6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +45,17 @@ pub const SUPPORTED: &[VersionRange] = &[
     VersionRange::v1(CLIPBOARD),
     VersionRange::v1(FILES),
     VersionRange::v1(DISPLAY),
+    VersionRange::v1(AUDIO),
 ];
+
+/// Restrict the local offer before sending it and when intersecting ranges.
+pub fn offer(audio: bool) -> Vec<VersionRange> {
+    SUPPORTED
+        .iter()
+        .copied()
+        .filter(|v| audio || v.feature != AUDIO)
+        .collect()
+}
 
 const MAX_FEATURES: usize = 32;
 
@@ -58,6 +67,11 @@ impl Negotiated {
     /// Parse the peer's offer directly from the bounded frame. Check its
     /// count before allocating or decoding any entries.
     pub fn negotiate(payload: &[u8]) -> Result<Self, DecodeError> {
+        Self::negotiate_for(payload, true)
+    }
+
+    /// Compute the intersection with the same local offer sent on this connection.
+    pub fn negotiate_for(payload: &[u8], audio: bool) -> Result<Self, DecodeError> {
         use DecodeError::Negotiation;
         let (count, mut rest) = postcard::take_from_bytes::<usize>(payload)?;
         if count > MAX_FEATURES {
@@ -75,7 +89,7 @@ impl Negotiated {
                 return Err(Negotiation("duplicate feature range"));
             }
             seen.push(offer.feature);
-            if let Some(i) = index(offer.feature) {
+            if let Some(i) = index(offer.feature).filter(|_| audio || offer.feature != AUDIO) {
                 versions[i] = SUPPORTED[i].common(offer).unwrap_or(0);
             }
         }
