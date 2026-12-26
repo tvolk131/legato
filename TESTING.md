@@ -466,7 +466,10 @@ retention are listed there.
 ## Audio
 
 The normal suite includes synthetic native callbacks, real Opus and paired
-iroh loopback sessions. The focused command is
+iroh loopback sessions. Two simulated sources share one output. Stopping the
+first leaves the second audible, then simulated device loss stops capture
+without interrupting input. Other tests cover cancellation before startup and
+retired sessions. The focused command is
 `cargo test --locked -p legato-audio -p legato-engine -p legato-net -p legato-cli audio`.
 Run `cargo test --locked -p legato-audio` for all codec and device adapter tests.
 These tests do not use system audio. See the [two-computer audio checklist](docs/audio.md)

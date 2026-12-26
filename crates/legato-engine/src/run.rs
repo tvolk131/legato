@@ -491,9 +491,6 @@ pub(crate) async fn run(
                 let Some(event) = event else { break };
                 match event {
                     SessionEvent::Connected(session) => {
-                        if let Some(worker) = audio {
-                            worker.connected(&session);
-                        }
                         let next = MachineId(ids.len() as u32 + 1);
                         let machine = *ids.entry(session.peer).or_insert(next);
                         capture.send(CaptureCommand::SetRemap(machine, remap(&config, session.remote.os)));
@@ -506,6 +503,9 @@ pub(crate) async fn run(
                         peer_screens(&ctx, session.peer, &session.remote.screens);
                         session.send(Control::ControlMode(control_mode(&config)));
                         session.send(caps.announce());
+                        if let Some(worker) = audio {
+                            worker.connected(&session);
+                        }
                         sessions.write().unwrap().insert(machine, session.clone());
                         by_peer.write().unwrap().insert(session.peer, session.clone());
                         peers.insert(machine, Peer {
