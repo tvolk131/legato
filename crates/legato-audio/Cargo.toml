@@ -1,6 +1,6 @@
 [package]
 name = "legato-audio"
-description = "Native system playback capture and output selection for Legato"
+description = "Native system audio capture, streaming and playback for Legato"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+kodecs-opus = "0.3.0"
+rubato = { version = "5.1.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 crossbeam-utils = "0.8.23"
