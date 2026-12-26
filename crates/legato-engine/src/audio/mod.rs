@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use legato_audio::AudioBackend;
 pub use legato_audio::Output;
 #[cfg(target_os = "macos")]
@@ -101,7 +101,7 @@ impl Route {
 /// it of new connections. Device startup, permission prompts and encoding
 /// cannot block input dispatch.
 pub(crate) struct Worker {
-    connections: mpsc::SyncSender<Arc<Session>>,
+    connections: mpsc::SyncSender<Option<Arc<Session>>>,
     stopping: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -115,7 +115,7 @@ impl Worker {
         route: Route,
         status: broadcast::Sender<Status>,
     ) -> Result<Self> {
-        let (connections, rx) = mpsc::sync_channel::<Arc<Session>>(32);
+        let (connections, rx) = mpsc::sync_channel::<Option<Arc<Session>>>(32);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let thread = thread::Builder::new()
@@ -124,7 +124,13 @@ impl Worker {
                 let mut router = Router::<B>::new(route, status);
                 let mut next_check = Instant::now();
                 while !stop.load(Ordering::Acquire) {
-                    for session in rx.try_iter().take(32) {
+                    // Wait on the channel when idle. Device teardown may itself
+                    // park this thread, consuming a concurrent unpark token.
+                    if router.links.is_empty() {
+                        let Ok(Some(session)) = rx.recv() else { break };
+                        router.connect(session);
+                    }
+                    for session in rx.try_iter().take(32).flatten() {
                         router.connect(session);
                     }
                     let now = Instant::now();
@@ -138,9 +144,7 @@ impl Worker {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if router.links.is_empty() {
-                        thread::park();
-                    } else {
+                    if !router.links.is_empty() {
                         thread::park_timeout(Duration::from_millis(20));
                     }
                 }
@@ -153,7 +157,7 @@ impl Worker {
     }
 
     pub fn connected(&self, session: &Arc<Session>) {
-        if self.connections.try_send(session.clone()).is_err() {
+        if self.connections.try_send(Some(session.clone())).is_err() {
             tracing::warn!("audio worker could not accept connection");
         }
         if let Some(worker) = &self.thread {
@@ -163,6 +167,8 @@ impl Worker {
 
     pub fn request_stop(&self) {
         self.stopping.store(true, Ordering::Release);
+        // If the queue is full, recv() already has something to wake it.
+        let _ = self.connections.try_send(None);
         if let Some(worker) = &self.thread {
             worker.thread().unpark();
         }
@@ -393,51 +399,34 @@ impl<B: AudioBackend> Link<B> {
             return Ok(false);
         }
         let inbox = session.audio().context("audio was not negotiated")?;
+        // Drain queued revocations before opening a device. In particular,
+        // an Accept followed by Stop must not trigger a recording prompt.
+        let mut pending = None;
         while let Some(signal) = inbox.next_signal()? {
+            if stop.load(Ordering::Acquire) || session.is_closed() {
+                return Ok(false);
+            }
             match signal {
                 Signal::Stop(id) if self.id == Some(id) => {
                     self.id = None;
                     return Ok(false);
                 }
                 Signal::Offer(id) => {
-                    let Route::Output {
-                        id: device_id,
-                        local_gain,
-                        ..
-                    } = route
-                    else {
-                        bail!(
-                            "Both devices are trying to send audio. Choose an output on one device."
-                        );
-                    };
                     ensure!(
-                        matches!(self.phase, Phase::AwaitingOffer),
+                        matches!(route, Route::Output { .. }),
+                        "Both devices are trying to send audio. Choose an output on one device."
+                    );
+                    ensure!(
+                        matches!(self.phase, Phase::AwaitingOffer) && self.id.is_none(),
                         "unexpected second audio offer"
                     );
                     self.id = Some(id);
-                    if output.is_none() {
-                        *output = Some(OutputDevice::open(device_id, *local_gain)?);
-                    }
-                    if stop.load(Ordering::Acquire)
-                        || !session.send(Control::Audio(Signal::Accept(id)))
-                    {
-                        return Ok(false);
-                    }
-                    self.phase = Phase::Accepted;
-                    self.deadline = Instant::now() + START_TIMEOUT;
+                    pending = Some(id);
                 }
                 Signal::Accept(id)
                     if self.id == Some(id) && matches!(self.phase, Phase::Offered) =>
                 {
-                    let capture = Capture::start().context("opening system playback capture")?;
-                    if stop.load(Ordering::Acquire)
-                        || session.is_closed()
-                        || !session.send(Control::Audio(Signal::Started(id)))
-                    {
-                        return Ok(false);
-                    }
-                    self.phase = Phase::Sending(Box::new(capture));
-                    tracing::info!(peer = %session.peer.fmt_short(), "mirroring system playback");
+                    pending = Some(id);
                 }
                 Signal::Started(id)
                     if self.id == Some(id) && matches!(self.phase, Phase::Accepted) =>
@@ -449,6 +438,44 @@ impl<B: AudioBackend> Link<B> {
                 // while this connection is in the locally offered state.
                 _ => {}
             }
+        }
+        if let Some(id) = pending {
+            if stop.load(Ordering::Acquire) || session.is_closed() {
+                return Ok(false);
+            }
+            match route {
+                Route::Output {
+                    id: device_id,
+                    local_gain,
+                    ..
+                } => {
+                    if output.is_none() {
+                        *output = Some(OutputDevice::open(device_id, *local_gain)?);
+                    }
+                    if stop.load(Ordering::Acquire)
+                        || session.is_closed()
+                        || !session.send(Control::Audio(Signal::Accept(id)))
+                    {
+                        return Ok(false);
+                    }
+                    self.phase = Phase::Accepted;
+                    self.deadline = Instant::now() + START_TIMEOUT;
+                }
+                Route::MirrorTo(_) => {
+                    let capture = Capture::start().context("opening system playback capture")?;
+                    if stop.load(Ordering::Acquire)
+                        || session.is_closed()
+                        || !session.send(Control::Audio(Signal::Started(id)))
+                    {
+                        return Ok(false);
+                    }
+                    self.phase = Phase::Sending(Box::new(capture));
+                    tracing::info!(peer = %session.peer.fmt_short(), "mirroring system playback");
+                }
+            }
+            // Recheck for a Stop received during a slow device open before
+            // draining even the first captured block.
+            return Ok(true);
         }
         match &mut self.phase {
             Phase::Sending(capture) => {

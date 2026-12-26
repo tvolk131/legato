@@ -1,26 +1,46 @@
 //! Real paired iroh sessions, codec and worker threads. Only the native
 //! devices are replaced. Never starts desktop input or hardware audio.
 use super::*;
+use anyhow::bail;
 use legato_audio::{AudioStream, CaptureMode, Frame};
 use legato_net::{Net, NetConfig, SessionEvent, Store};
 use legato_proto::{Hello, Os, PROTOCOL_VERSION, Screens};
 use std::sync::atomic::AtomicUsize;
 use tokio::time::timeout;
 
-struct Pair {
-    _dir: tempfile::TempDir,
+struct Source {
     source: Net,
-    sink: Net,
     outgoing: Arc<Session>,
     incoming: Arc<Session>,
+    source_events: Events,
 }
 
-async fn pair() -> Result<Pair> {
+type Events = tokio::sync::mpsc::UnboundedReceiver<SessionEvent>;
+
+async fn connected(events: &mut Events) -> Result<Arc<Session>> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::Connected(session)) => return Ok(session),
+                Some(SessionEvent::PathChanged { .. }) => {}
+                event => bail!("loopback session failed: {event:?}"),
+            }
+        }
+    })
+    .await?
+}
+
+async fn network<const N: usize>() -> Result<(tempfile::TempDir, Net, [Source; N])> {
     let dir = tempfile::tempdir()?;
-    let src = Store::open(dir.path().join("source"))?;
     let dst = Store::open(dir.path().join("sink"))?;
-    src.add_peer(dst.identity()?.public(), "Mac".into(), Os::MacOs)?;
-    dst.add_peer(src.identity()?.public(), "PC".into(), Os::Windows)?;
+    let mut stores = Vec::new();
+    for i in 0..N {
+        let name = format!("PC{i}");
+        let src = Store::open(dir.path().join(&name))?;
+        src.add_peer(dst.identity()?.public(), "Mac".into(), Os::MacOs)?;
+        dst.add_peer(src.identity()?.public(), name.clone(), Os::Windows)?;
+        stores.push((src, name));
+    }
     let node = |store: &Store, name: &str, os| {
         Net::start(NetConfig {
             store_dir: Some(store.dir().to_owned()),
@@ -31,10 +51,8 @@ async fn pair() -> Result<Pair> {
             mdns: false,
         })
     };
-    let source = node(&src, "PC", Os::Windows).await?;
     let sink = node(&dst, "Mac", Os::MacOs).await?;
-    let sessions = |net: &Net, peer: &Net| {
-        net.remember(peer.addr());
+    let sessions = |net: &Net, peers| {
         net.start_sessions_with_audio(
             Hello {
                 protocol: PROTOCOL_VERSION,
@@ -46,26 +64,36 @@ async fn pair() -> Result<Pair> {
                     native_per_desk: 1.,
                 },
             },
-            HashSet::from([peer.id()]),
+            peers,
         )
     };
-    let mut src_events = sessions(&source, &sink);
-    let mut dst_events = sessions(&sink, &source);
-    let (Some(SessionEvent::Connected(outgoing)), Some(SessionEvent::Connected(incoming))) =
-        timeout(Duration::from_secs(10), async {
-            tokio::join!(src_events.recv(), dst_events.recv())
-        })
-        .await?
-    else {
-        bail!("loopback session failed")
-    };
-    Ok(Pair {
-        _dir: dir,
-        source,
+    let mut nodes = Vec::new();
+    for (src, name) in stores {
+        let source = node(&src, &name, Os::Windows).await?;
+        source.remember(sink.addr());
+        sink.remember(source.addr());
+        nodes.push(source);
+    }
+    let mut dst_events = sessions(&sink, nodes.iter().map(Net::id).collect());
+    let mut sources = Vec::new();
+    // Start each source in turn so the incoming session has a known owner.
+    for source in nodes {
+        let mut source_events = sessions(&source, HashSet::from([sink.id()]));
+        let (outgoing, incoming) =
+            tokio::try_join!(connected(&mut source_events), connected(&mut dst_events))?;
+        assert_eq!(incoming.peer, source.id());
+        sources.push(Source {
+            source,
+            outgoing,
+            incoming,
+            source_events,
+        });
+    }
+    Ok((
+        dir,
         sink,
-        outgoing,
-        incoming,
-    })
+        sources.try_into().unwrap_or_else(|_| unreachable!()),
+    ))
 }
 
 struct TestStream {
@@ -89,14 +117,14 @@ impl Drop for TestStream {
         self.stopped.store(true, Ordering::Release);
         self.task.take().unwrap().join().unwrap();
         if !self.playback {
-            CAPTURING.store(false, Ordering::Release);
+            CAPTURING.fetch_sub(1, Ordering::Release);
         }
     }
 }
 
 // These simulated devices are exclusive to the end-to-end test below.
 struct Synthetic;
-static CAPTURING: AtomicBool = AtomicBool::new(false);
+static CAPTURING: AtomicUsize = AtomicUsize::new(0);
 static UNPLUGGED: AtomicBool = AtomicBool::new(false);
 static OUTPUT_OPENS: AtomicUsize = AtomicUsize::new(0);
 static AUDIBLE_FRAMES: AtomicUsize = AtomicUsize::new(0);
@@ -118,7 +146,7 @@ impl AudioBackend for Synthetic {
             OUTPUT_OPENS.load(Ordering::Acquire) == 1,
             "captured before output consent"
         );
-        assert!(!CAPTURING.swap(true, Ordering::AcqRel));
+        CAPTURING.fetch_add(1, Ordering::AcqRel);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let task = thread::spawn(move || {
@@ -168,18 +196,19 @@ impl AudioBackend for Synthetic {
 
 #[tokio::test]
 async fn resampled_opus_reaches_the_selected_output_and_unplug_stops_capture() -> Result<()> {
-    let p = pair().await?;
+    let (_dir, sink_node, [p, q]) = network().await?;
     let (status, mut events) = broadcast::channel(16);
-    let from = Route::MirrorTo(p.sink.id());
+    let from = Route::MirrorTo(sink_node.id());
     let to = Route::Output {
         id: "headset-uid".into(),
-        sources: HashMap::from([(p.source.id(), 0.5)]),
+        sources: HashMap::from([(p.source.id(), 0.5), (q.source.id(), 0.25)]),
         local_gain: None,
     };
     from.validate(&p.source)?;
-    to.validate(&p.sink)?;
+    to.validate(&sink_node)?;
     let source = Worker::spawn::<Synthetic>(from, status.clone())?;
     source.connected(&p.outgoing);
+    let second = Worker::spawn::<Synthetic>(Route::MirrorTo(sink_node.id()), status.clone())?;
     let sink = Worker::spawn::<Synthetic>(to, status)?;
     sink.connected(&p.incoming);
 
@@ -193,7 +222,28 @@ async fn resampled_opus_reaches_the_selected_output_and_unplug_stops_capture() -
     })
     .await
     .context("no audio at the selected device")?;
-    assert!(CAPTURING.load(Ordering::Acquire));
+    assert_eq!(CAPTURING.load(Ordering::Acquire), 1);
+    second.connected(&q.outgoing);
+    sink.connected(&q.incoming);
+    timeout(Duration::from_secs(10), async {
+        while CAPTURING.load(Ordering::Acquire) != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("second source did not start")?;
+    source.shutdown().await?;
+    assert_eq!(CAPTURING.load(Ordering::Acquire), 1);
+    // More frames than the output queue and jitter window can retain.
+    let before = AUDIBLE_FRAMES.load(Ordering::Acquire);
+    timeout(Duration::from_secs(10), async {
+        while AUDIBLE_FRAMES.load(Ordering::Acquire) < before + 24_000 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("remaining source went silent")?;
+    assert_eq!(OUTPUT_OPENS.load(Ordering::Acquire), 1);
     UNPLUGGED.store(true, Ordering::Release);
     let event = timeout(Duration::from_secs(5), events.recv()).await??;
     assert!(
@@ -201,7 +251,7 @@ async fn resampled_opus_reaches_the_selected_output_and_unplug_stops_capture() -
         "{event:?}"
     );
     timeout(Duration::from_secs(5), async {
-        while CAPTURING.load(Ordering::Acquire) {
+        while CAPTURING.load(Ordering::Acquire) != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -209,10 +259,12 @@ async fn resampled_opus_reaches_the_selected_output_and_unplug_stops_capture() -
     .context("capture did not stop on unplug")?;
     assert_eq!(OUTPUT_OPENS.load(Ordering::Acquire), 1);
     assert!(!p.outgoing.is_closed(), "losing audio must not stop input");
-    source.shutdown().await?;
+    assert!(!q.outgoing.is_closed());
+    second.shutdown().await?;
     sink.shutdown().await?;
+    q.source.shutdown().await;
     p.source.shutdown().await;
-    p.sink.shutdown().await;
+    sink_node.shutdown().await;
     Ok(())
 }
 
@@ -237,10 +289,53 @@ impl AudioBackend for Closed {
 }
 
 #[tokio::test]
-async fn stale_acceptance_and_a_missing_output_cannot_start_capture() -> Result<()> {
-    let p = pair().await?;
+async fn stop_queued_after_accept_does_not_open_capture() -> Result<()> {
+    let (_dir, sink_node, [mut p]) = network().await?;
     let (status, mut events) = broadcast::channel(16);
-    let mut source = Router::<Closed>::new(Route::MirrorTo(p.sink.id()), status.clone());
+    let mut source = Router::<Closed>::new(Route::MirrorTo(sink_node.id()), status);
+    source.connect(p.outgoing.clone());
+    let id = source.links[&sink_node.id()].id.unwrap();
+    assert!(p.incoming.send(Control::Audio(Signal::Accept(id))));
+    assert!(p.incoming.send(Control::Audio(Signal::Stop(id))));
+    // A reliable control following the revocation proves both signals have
+    // reached the worker queue before the next tick.
+    assert!(p.incoming.send(Control::Yield));
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match p.source_events.recv().await {
+                Some(SessionEvent::Control {
+                    msg: Control::Yield,
+                    ..
+                }) => break,
+                Some(SessionEvent::PathChanged { .. }) => {}
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
+    })
+    .await?;
+    source.tick(false, &AtomicBool::new(false));
+    assert!(source.links.is_empty());
+    assert!(events.try_recv().is_err());
+    assert!(!p.outgoing.is_closed());
+    p.source.shutdown().await;
+    sink_node.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_idle_worker_can_always_stop() -> Result<()> {
+    let (status, _) = broadcast::channel(16);
+    let id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let worker = Worker::spawn::<Closed>(Route::MirrorTo(id), status)?;
+    timeout(Duration::from_secs(5), worker.shutdown()).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_acceptance_and_a_missing_output_cannot_start_capture() -> Result<()> {
+    let (_dir, sink_node, [p]) = network().await?;
+    let (status, mut events) = broadcast::channel(16);
+    let mut source = Router::<Closed>::new(Route::MirrorTo(sink_node.id()), status.clone());
     let mut sink = Router::<Closed>::new(
         Route::Output {
             id: "missing".into(),
@@ -251,7 +346,7 @@ async fn stale_acceptance_and_a_missing_output_cannot_start_capture() -> Result<
     );
     source.connect(p.outgoing.clone());
     sink.connect(p.incoming.clone());
-    let offered = source.links[&p.sink.id()].id.unwrap();
+    let offered = source.links[&sink_node.id()].id.unwrap();
     let stale = NonZeroU64::new(offered.get() + 1).unwrap();
     assert!(p.incoming.send(Control::Audio(Signal::Accept(stale))));
     let stop = AtomicBool::new(false);
