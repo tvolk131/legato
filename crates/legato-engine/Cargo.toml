@@ -12,9 +12,11 @@ publish.workspace = true
 anyhow.workspace = true
 arboard = "3.6.1"
 bytes.workspace = true
+crossbeam-queue = "0.3.14"
 directories.workspace = true
 png = "0.18.1"
 postcard.workspace = true
+legato-audio = { path = "../legato-audio" }
 legato-core.workspace = true
 legato-net.workspace = true
 legato-proto.workspace = true

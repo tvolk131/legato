@@ -10,6 +10,7 @@ use legato_engine::{Engine, Status};
 use legato_net::{Net, PairedPeer};
 use tokio::sync::broadcast::error::RecvError;
 
+mod audio;
 mod commands;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -65,7 +66,12 @@ enum Command {
     },
     /// Start sharing: control paired devices from this machine's keyboard and mouse, or
     /// let them control this one.
-    Run,
+    Run {
+        #[command(flatten)]
+        audio: audio::Options,
+    },
+    /// List local audio output IDs without opening a stream. Use one with run --audio-output.
+    AudioOutputs,
     /// Show displays, permissions, network status and paired devices, for bug reports.
     Doctor,
 }
@@ -113,7 +119,8 @@ async fn main() -> ExitCode {
             )
             .await
         }
-        Command::Run => run(&cli.home).await,
+        Command::Run { audio } => run(&cli.home, audio).await,
+        Command::AudioOutputs => audio::list(),
         Command::Doctor => commands::doctor(&cli.home).await,
     };
     match result {
@@ -199,13 +206,14 @@ pub(crate) fn find_paired(net: &Net, query: &str) -> Result<PairedPeer> {
     }
 }
 
-async fn run(home: &Option<PathBuf>) -> Result<()> {
+async fn run(home: &Option<PathBuf>, audio: audio::Options) -> Result<()> {
     let engine = Engine::start(home.clone(), VERSION).await?;
     if engine.net().paired_peers().is_empty() {
         bail!("no paired devices yet: run `legato pair` on both devices first");
     }
     let mut status = engine.subscribe();
-    engine.start_sharing()?;
+    let route = audio.resolve(engine.net())?;
+    engine.start_sharing_with_audio(route)?;
     tracing::info!(
         "Legato {VERSION} running as \"{}\". Ctrl+C to stop.",
         engine.net().config().name

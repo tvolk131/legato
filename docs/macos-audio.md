@@ -1,7 +1,7 @@
 # macOS system audio
 
 `legato_audio::mac::Backend` is a native backend for Apple silicon on macOS 26+.
-This phase has no network transport or app controls. Listing outputs reads device
+For CLI routing see [audio mirroring](audio.md). Listing outputs reads device
 metadata only. Playback uses an output-only HAL Audio Unit pinned to a Core Audio
 device UID. It never changes the default or substitutes another output.
 
