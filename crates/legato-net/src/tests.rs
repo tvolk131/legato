@@ -179,39 +179,87 @@ async fn cursor_updates_arrive_in_order_without_video_or_motion() {
     }
 }
 
-#[tokio::test]
-async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_streams() {
-    use crate::framing::{expect_frame, read_payload, write_frame};
-    use legato_proto::{FileHeader, FilePurpose, Greeting, features::*};
-
+// Drive the wire directly so we can vary the remote offer without changing
+// either endpoint's production feature table.
+async fn raw_peer() -> (Net, Net, mpsc::UnboundedReceiver<SessionEvent>) {
     let (a, b) = (node("few", Os::Windows).await, node("all", Os::MacOs).await);
     let (dialer, listener) = if a.id().as_bytes() < b.id().as_bytes() {
-        (&a, &b)
+        (a, b)
     } else {
-        (&b, &a)
+        (b, a)
     };
-    pair(dialer, listener, true, true).await;
-    let mut events = listener.start_sessions(hello(listener));
+    pair(&dialer, &listener, true, true).await;
+    let events = listener.start_sessions(hello(&listener));
+    (dialer, listener, events)
+}
+
+async fn greet(
+    dialer: &Net,
+    listener: &Net,
+) -> (
+    iroh::endpoint::Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+) {
+    use crate::framing::{expect_frame, write_frame};
+    use legato_proto::{Greeting, features::*};
+
+    let conn = dialer
+        .endpoint()
+        .connect(listener.addr(), SESSION_ALPN)
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_frame(&mut send, &Greeting::Hello(hello(dialer)))
+        .await
+        .unwrap();
+    let Greeting::Hello(remote) = expect_frame(&mut recv).await.unwrap();
+    assert_eq!(remote, hello(listener));
+    let advertised: Vec<VersionRange> = expect_frame(&mut recv).await.unwrap();
+    assert_eq!(advertised, SUPPORTED);
+    assert!(!advertised.iter().any(|v| v.feature == AUDIO));
+    (conn, send, recv)
+}
+
+#[tokio::test]
+async fn incompatible_required_feature_is_reported_before_connecting() {
+    use legato_proto::features::*;
+
+    for (feature, name) in [(INPUT, "input"), (LAYOUT, "layout")] {
+        let (dialer, listener, mut events) = raw_peer().await;
+        timeout(Duration::from_secs(10), async {
+            let (_conn, mut send, mut recv) = greet(&dialer, &listener).await;
+            let mut offer = SUPPORTED.to_vec();
+            let range = offer.iter_mut().find(|v| v.feature == feature).unwrap();
+            range.min = range.max + 1;
+            range.max = range.min;
+            crate::framing::write_frame(&mut send, &offer)
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), None);
+            assert_matches!(events.recv().await, Some(SessionEvent::PeerIssue {
+                peer, issue: PeerIssue::FeatureMismatch { feature, peer_version },
+            }) if peer == dialer.id() && feature == name && peer_version == "test");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_streams() {
+    use crate::framing::{read_payload, write_frame};
+    use legato_proto::{FileHeader, FilePurpose, features::*};
+
+    let (dialer, listener, mut events) = raw_peer().await;
     timeout(Duration::from_secs(10), async {
-        let conn = dialer
-            .endpoint()
-            .connect(listener.addr(), SESSION_ALPN)
-            .await
-            .unwrap();
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        write_frame(&mut send, &Greeting::Hello(hello(dialer)))
-            .await
-            .unwrap();
-        let Greeting::Hello(remote) = expect_frame(&mut recv).await.unwrap();
-        assert_eq!(remote, hello(listener));
-        let advertised: Vec<VersionRange> = expect_frame(&mut recv).await.unwrap();
-        assert_eq!(advertised, SUPPORTED);
-        assert!(!advertised.iter().any(|v| v.feature == AUDIO));
+        let (conn, mut send, mut recv) = greet(&dialer, &listener).await;
         assert!(
             events.try_recv().is_err(),
             "session published before negotiation"
         );
-        let mut offer = advertised;
+        let mut offer = SUPPORTED.to_vec();
         offer.retain(|v| matches!(v.feature, INPUT | LAYOUT));
         offer.push(VersionRange {
             feature: Feature(77),
@@ -242,7 +290,9 @@ async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_stream
         // bypasses the sending Session's feature checks.
         let (mut file_send, mut reply) = conn.open_bi().await.unwrap();
         write_frame(&mut file_send, &file).await.unwrap();
-        file_send.finish().unwrap();
+        // Keep the send side open so a transport ACK alone cannot satisfy
+        // this assertion. The listener must actively stop reading.
+        assert_matches!(file_send.stopped().await, Ok(Some(_)));
         assert!(!matches!(reply.read(&mut [0; 1]).await, Ok(Some(_))));
         for tag in [legato_proto::blob::VIDEO, legato_proto::blob::CLIPBOARD] {
             let mut stream = conn.open_uni().await.unwrap();
@@ -250,8 +300,7 @@ async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_stream
                 .write_all(&[tag, 0, 0, 0, 0, 0, 0, 0, 0])
                 .await
                 .unwrap();
-            stream.finish().unwrap();
-            let _ = stream.stopped().await;
+            assert_matches!(stream.stopped().await, Ok(Some(_)));
         }
         // Unknown feature 77 contains arbitrary bytes. The following input
         // must remain aligned and valid in both directions.
@@ -809,6 +858,47 @@ async fn pairing_again_keeps_the_running_session() {
     // and over.
     assert_quiet(&mut ae, Duration::from_secs(3)).await;
     assert_quiet(&mut be, Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn buffered_clipboard_cannot_publish_after_input_only_reconnect() {
+    use legato_proto::features::*;
+
+    let (dialer, listener, mut events) = raw_peer().await;
+    timeout(Duration::from_secs(10), async {
+        let (_old, mut send, _recv) = greet(&dialer, &listener).await;
+        crate::framing::write_frame(&mut send, &SUPPORTED)
+            .await
+            .unwrap();
+        let reader = session::BulkEvents {
+            shared: listener.shared.clone(),
+            session: next_connected(&mut events).await,
+        };
+        let clipboard = || SessionEvent::Blob {
+            peer: dialer.id(),
+            tag: legato_proto::blob::CLIPBOARD,
+            data: vec![42],
+        };
+        reader.publish(clipboard());
+        assert_matches!(events.recv().await, Some(SessionEvent::Blob { .. }));
+
+        // Hold a fully read event across a real session replacement. Its
+        // originating connection had clipboard permission, the new one doesn't.
+        let delayed = clipboard();
+        let (_new, mut send, _recv) = greet(&dialer, &listener).await;
+        let mut offer = SUPPORTED.to_vec();
+        offer.retain(|v| matches!(v.feature, INPUT | LAYOUT));
+        crate::framing::write_frame(&mut send, &offer)
+            .await
+            .unwrap();
+        assert_matches!(events.recv().await, Some(SessionEvent::Disconnected { .. }));
+        let current = next_connected(&mut events).await;
+        assert!(!current.features.supports(CLIPBOARD));
+        reader.publish(delayed);
+        assert_matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -83,8 +83,10 @@ impl Negotiated {
             return Err(Negotiation("trailing data in feature offer"));
         }
         let negotiated = Self(versions);
-        if !negotiated.supports(INPUT) || !negotiated.supports(LAYOUT) {
-            return Err(Negotiation("no common input or layout version"));
+        for (feature, name) in [(INPUT, "input"), (LAYOUT, "layout")] {
+            if !negotiated.supports(feature) {
+                return Err(DecodeError::RequiredFeature(name));
+            }
         }
         Ok(negotiated)
     }
@@ -178,11 +180,17 @@ mod tests {
             offers.push(invalid);
             assert!(negotiate(&offers).is_err());
         }
-        assert!(negotiate(&SUPPORTED[1..]).is_err());
+        assert!(matches!(
+            negotiate(&SUPPORTED[1..]),
+            Err(DecodeError::RequiredFeature("input"))
+        ));
         let mut incompatible = SUPPORTED.to_vec();
         incompatible[1].min = 2;
         incompatible[1].max = 3;
-        assert!(negotiate(&incompatible).is_err());
+        assert!(matches!(
+            negotiate(&incompatible),
+            Err(DecodeError::RequiredFeature("layout"))
+        ));
         assert!(Negotiated::negotiate(&[33]).is_err());
         let mut valid = postcard::to_stdvec(SUPPORTED).unwrap();
         assert!(Negotiated::negotiate(&valid[..valid.len() - 1]).is_err());

@@ -455,6 +455,8 @@ pub enum DecodeError {
     Malformed(#[from] postcard::Error),
     #[error("invalid feature negotiation: {0}")]
     Negotiation(&'static str),
+    #[error("no compatible {0} version")]
+    RequiredFeature(&'static str),
     #[error("invalid control frame: {0}")]
     Control(&'static str),
 }

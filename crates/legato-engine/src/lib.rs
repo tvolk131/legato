@@ -472,7 +472,8 @@ pub fn human_bytes(bytes: u64) -> String {
 /// Short, actionable text for a paired peer's connection issue, for device rows in the UI.
 pub fn describe_peer_issue(issue: &legato_net::PeerIssue) -> String {
     match issue {
-        legato_net::PeerIssue::ProtocolMismatch { peer_version, .. } => format!(
+        legato_net::PeerIssue::ProtocolMismatch { peer_version, .. }
+        | legato_net::PeerIssue::FeatureMismatch { peer_version, .. } => format!(
             "Can't connect · Running Legato {peer_version}. Update both devices to the same version."
         ),
         legato_net::PeerIssue::NotPaired => {
@@ -504,6 +505,13 @@ pub fn describe(status: &Status, name_of: impl Fn(&EndpointId) -> String) -> Opt
             } => format!(
                 "\"{}\" is running Legato {peer_version} (protocol {peer_protocol}), while this \
                  device uses protocol {our_protocol}. Update both to the same version.",
+                name_of(id)
+            ),
+            legato_net::PeerIssue::FeatureMismatch {
+                feature,
+                peer_version,
+            } => format!(
+                "Legato {peer_version} on \"{}\" uses an incompatible {feature} protocol. Update both devices to the same version.",
                 name_of(id)
             ),
             legato_net::PeerIssue::NotPaired => format!(

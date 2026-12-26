@@ -112,7 +112,9 @@ both machines for hardware validation.
 Each peer sends a length-prefixed Postcard sequence of at most 32 distinct
 `(feature, min, max)` triples after the greeting. All three fields are nonzero
 `u16` values. Each side selects the highest shared version per feature for this
-connection. Input (1) and layout (2) are required. Clipboard (3), files (4)
+connection. Input (1) and layout (2) are required. If either lacks a shared
+version, the devices report an incompatibility and recommend updating both.
+Clipboard (3), files (4)
 and display (5) can be omitted independently. Clipboard files require both
 clipboard and files. Audio (6) is reserved and is not advertised. A negotiated
 feature describes protocol support. Local sharing settings still apply.
