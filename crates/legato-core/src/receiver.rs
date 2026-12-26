@@ -132,7 +132,6 @@ impl Receiver {
                 }
             }
             Control::FileCancel { .. }
-            | Control::Hello(_)
             | Control::Screens(_)
             | Control::Yield
             | Control::Placement { .. }

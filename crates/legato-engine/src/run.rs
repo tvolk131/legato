@@ -15,6 +15,7 @@ use legato_core::controller::{
 };
 use legato_core::{ActivityFilter, Inject, KeyRemap, Layout, MachineId, Origin};
 use legato_net::{EndpointId, Session, SessionEvent};
+use legato_proto::features::{CLIPBOARD, DISPLAY};
 use legato_proto::{
     Control, ControlMode, Datagram, ExtendRequest, FilePurpose, Os, Point, Screens, blob,
 };
@@ -105,6 +106,16 @@ fn send_files_in_background(
     paths: Vec<PathBuf>,
     purpose: FilePurpose,
 ) {
+    if !session.features.allows_file(purpose) {
+        if purpose != FilePurpose::Clipboard {
+            ctx.status(Status::FileTransferFailed {
+                peer: session.peer,
+                sending: true,
+                reason: "That device doesn't support file sharing.".into(),
+            });
+        }
+        return;
+    }
     let status = ctx.engine.status.clone();
     tokio::spawn(async move {
         let _ = status.send(Status::FilesSending {
@@ -240,7 +251,13 @@ pub(crate) async fn run(
             .then(|| {
                 let sessions = sessions.clone();
                 ClipboardSync::start(
-                    move || !sessions.read().unwrap().is_empty(),
+                    move || {
+                        sessions
+                            .read()
+                            .unwrap()
+                            .values()
+                            .any(|s| s.features.supports(CLIPBOARD))
+                    },
                     move |c| {
                         let _ = tx.send(c);
                     },
@@ -416,6 +433,12 @@ pub(crate) async fn run(
                 }
                 RunCommand::Extend { to, request } => {
                     match by_peer.read().unwrap().get(&to).cloned() {
+                        Some(session) if !session.features.supports(DISPLAY) => {
+                            ctx.status(Status::ExtendEnded {
+                                id: to,
+                                reason: "that device doesn't support display sharing".into(),
+                            });
+                        }
                         Some(session) => {
                             if let Some(old) = viewing.take()
                                 && old.peer != to
@@ -593,7 +616,6 @@ pub(crate) async fn run(
                                 #[cfg(not(target_os = "macos"))]
                                 let _ = track;
                             }
-                            Control::Hello(_) => {}
                             input => {
                                 if let Control::Enter { seq, .. } = input {
                                     // Its pointer came across onto this machine's screens.
