@@ -3,9 +3,9 @@
 //! Exactly one connection per pair of machines: the machine with the smaller id dials,
 //! the other accepts. (iroh also misbehaves with several connections to one peer.)
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -89,6 +89,7 @@ pub enum SessionEvent {
     Blob {
         peer: EndpointId,
         tag: u8,
+        generation: u64,
         data: Vec<u8>,
     },
     /// A file transfer. Read it with [`IncomingFile::recv`].
@@ -110,6 +111,8 @@ pub enum SessionEvent {
 /// A file arriving on its own stream.
 #[derive(Debug)]
 pub struct IncomingFile {
+    /// Exact connection that accepted this stream.
+    pub session: Weak<Session>,
     pub header: legato_proto::FileHeader,
     recv: Option<RecvStream>,
     reply: Option<SendStream>,
@@ -204,6 +207,8 @@ pub struct VideoFrame {
 /// A video stream arriving from a peer.
 #[derive(Debug)]
 pub struct IncomingVideo {
+    /// The viewer request that owns this track.
+    pub generation: u64,
     /// Which [`legato_proto::video_track`] it carries.
     pub track: u8,
     recv: RecvStream,
@@ -269,7 +274,7 @@ pub enum PathKind {
 /// Latest-wins mailbox for outbound blobs of a single tag.
 #[derive(Debug, Default)]
 struct BlobSlot {
-    pending: std::sync::Mutex<Option<Bytes>>,
+    pending: std::sync::Mutex<Option<(u64, Bytes)>>,
     notify: Notify,
 }
 
@@ -281,20 +286,78 @@ pub struct Session {
     pub remote: Hello,
     /// Features supported by both endpoints for the lifetime of this connection.
     pub features: Negotiated,
+    pub(crate) audio: Option<Arc<crate::audio::Inbox>>,
     pub(crate) conn: Connection,
     control: mpsc::UnboundedSender<Control>,
+    // All readers publish through this connection-local gate. Disconnect closes
+    // it before announcing the end. No hub lock or await on the input path.
+    events: RwLock<Option<mpsc::UnboundedSender<SessionEvent>>>,
+    active: AtomicBool,
+    clipboard: Arc<ClipboardOrder>,
     datagram_failed: AtomicBool,
     blobs: std::sync::Mutex<HashMap<u8, Arc<BlobSlot>>>,
 }
 
 impl Session {
+    /// A task retaining this exact session must not publish into its replacement.
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn publish(&self, event: SessionEvent) {
+        // After registration the only writer is close. Never wait for it.
+        let Ok(guard) = self.events.try_read() else {
+            return;
+        };
+        if let Some(events) = guard.as_ref() {
+            if let SessionEvent::Control {
+                msg: Control::FileCancel { batch },
+                ..
+            } = &event
+            {
+                self.clipboard.cancel(self.peer, *batch);
+            }
+            let _ = events.send(event);
+        }
+    }
+
+    /// One counter for file batches and clipboard blobs. Allocate before spawning
+    /// a scan or stream, so completion order cannot change copy order. A fresh
+    /// seed keeps on-disk clipboard paths distinct across application restarts.
+    pub fn next_transfer_id() -> u64 {
+        use std::sync::OnceLock;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+        NEXT.get_or_init(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            AtomicU64::new((nanos ^ ((std::process::id() as u64) << 32)).max(1))
+        })
+        .fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Recheck after network reads, file saves and clipboard decoding.
+    pub fn current_copy(&self, generation: u64) -> bool {
+        let events = self.events.read().unwrap();
+        events.is_some() && self.clipboard.current(self.peer, generation)
+    }
+
+    fn begin_copy(&self, generation: u64, files: bool) -> bool {
+        let events = self.events.read().unwrap();
+        events.is_some() && self.clipboard.begin(self.peer, generation, files)
+    }
+
     /// Returns false if this feature is unavailable or the session has ended.
     pub fn send(&self, msg: Control) -> bool {
-        self.features.supports(msg.feature()) && self.control.send(msg).is_ok()
+        self.is_active() && self.features.supports(msg.feature()) && self.control.send(msg).is_ok()
     }
 
     /// Sends an unreliable datagram. Returns false if it couldn't be sent.
     pub fn send_datagram(&self, msg: &Datagram) -> bool {
+        if !self.is_active() {
+            return false;
+        }
         let mut buf = [0u8; 32];
         let bytes = Bytes::copy_from_slice(legato_proto::encode_datagram_into(msg, &mut buf));
         match self.conn.send_datagram(bytes) {
@@ -321,6 +384,13 @@ impl Session {
     }
 
     pub(crate) fn close_with(&self, code: u32, reason: &[u8]) {
+        {
+            let mut events = self.events.write().unwrap();
+            if events.take().is_some() {
+                self.active.store(false, Ordering::Release);
+                self.clipboard.disconnected(self.peer);
+            }
+        }
         self.conn.close(code.into(), reason);
     }
 
@@ -330,7 +400,8 @@ impl Session {
     /// same tag is still in flight when a newer one is queued, the older stream is
     /// reset and replaced so a slow transfer cannot overwrite a newer clipboard copy.
     pub fn send_blob(&self, tag: u8, data: impl Into<Bytes>) {
-        if tag != legato_proto::blob::CLIPBOARD
+        if !self.is_active()
+            || tag != legato_proto::blob::CLIPBOARD
             || !self.features.supports(features::CLIPBOARD)
             || self.conn.close_reason().is_some()
         {
@@ -347,7 +418,7 @@ impl Session {
                 })
                 .clone()
         };
-        *slot.pending.lock().unwrap() = Some(data.into());
+        *slot.pending.lock().unwrap() = Some((Self::next_transfer_id(), data.into()));
         slot.notify.notify_one();
     }
 
@@ -357,6 +428,7 @@ impl Session {
         header: legato_proto::FileHeader,
         data: &mut (impl tokio::io::AsyncRead + Unpin),
     ) -> Result<()> {
+        anyhow::ensure!(self.is_active(), "session ended");
         if !self.features.allows_file(header.purpose) {
             bail!("file sharing is unavailable for this peer");
         }
@@ -399,7 +471,8 @@ impl Session {
     }
 
     /// Opens a stream to the peer for one [`legato_proto::video_track`].
-    pub async fn open_video(&self, track: u8) -> Result<VideoSender> {
+    pub async fn open_video(&self, generation: u64, track: u8) -> Result<VideoSender> {
+        anyhow::ensure!(self.is_active(), "session ended");
         if !self.features.supports(features::DISPLAY) {
             bail!("display sharing is unavailable for this peer");
         }
@@ -410,6 +483,7 @@ impl Session {
             VIDEO_PRIORITY
         })?;
         send.write_all(&[legato_proto::blob::VIDEO, track]).await?;
+        send.write_all(&generation.to_le_bytes()).await?;
         Ok(VideoSender { send })
     }
 }
@@ -423,6 +497,7 @@ enum BlobOutcome {
 async fn send_one_blob(
     conn: &Connection,
     tag: u8,
+    generation: u64,
     data: &[u8],
     slot: &mut Option<SendStream>,
 ) -> Result<()> {
@@ -430,6 +505,7 @@ async fn send_one_blob(
     send.set_priority(BULK_PRIORITY)?;
     let send = slot.insert(send);
     send.write_all(&[tag]).await?;
+    send.write_all(&generation.to_le_bytes()).await?;
     send.write_all(&(data.len() as u64).to_le_bytes()).await?;
     send.write_all(data).await?;
     send.finish()?;
@@ -442,7 +518,7 @@ async fn blob_sender(conn: Connection, tag: u8, slot: Arc<BlobSlot>) {
     let closed = conn.closed();
     tokio::pin!(closed);
     loop {
-        let data = loop {
+        let (generation, data) = loop {
             let notified = slot.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -467,7 +543,10 @@ async fn blob_sender(conn: Connection, tag: u8, slot: Arc<BlobSlot>) {
         };
         let mut stream: Option<SendStream> = None;
         let outcome = {
-            let send = timeout(BLOB_TIMEOUT, send_one_blob(&conn, tag, &data, &mut stream));
+            let send = timeout(
+                BLOB_TIMEOUT,
+                send_one_blob(&conn, tag, generation, &data, &mut stream),
+            );
             tokio::select! {
                 _ = &mut closed => BlobOutcome::Closed,
                 _ = superseded => BlobOutcome::Superseded,
@@ -521,16 +600,72 @@ pub(crate) struct Dialer {
     wake: Arc<Notify>,
 }
 
+/// Copy numbers are comparable only within a connection. Across peers,
+/// the most recently observed new header wins, even if its body is slower.
+#[derive(Debug, Default)]
+pub(crate) struct ClipboardOrder(Mutex<Copies>);
+
+#[derive(Debug, Default)]
+struct Copies {
+    latest: HashMap<EndpointId, u64>,
+    current: Option<(EndpointId, u64, bool)>,
+}
+
+impl ClipboardOrder {
+    pub(crate) fn begin(&self, peer: EndpointId, generation: u64, files: bool) -> bool {
+        let mut copies = self.0.lock().unwrap();
+        let latest = copies.latest.entry(peer).or_default();
+        if generation <= *latest {
+            // A file batch may span many independently scheduled streams.
+            return files && copies.current == Some((peer, generation, true));
+        }
+        *latest = generation;
+        copies.current = Some((peer, generation, files));
+        true
+    }
+
+    pub(crate) fn current(&self, peer: EndpointId, generation: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .current
+            .is_some_and(|(id, n, _)| id == peer && n == generation)
+    }
+
+    pub(crate) fn cancel(&self, peer: EndpointId, batch: u64) {
+        self.0
+            .lock()
+            .unwrap()
+            .current
+            .take_if(|copy| *copy == (peer, batch, true));
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.0.lock().unwrap().current = None;
+    }
+
+    pub(crate) fn disconnected(&self, peer: EndpointId) {
+        let mut copies = self.0.lock().unwrap();
+        copies.latest.remove(&peer);
+        copies.current.take_if(|(id, _, _)| *id == peer);
+    }
+}
+
 /// Session state while sessions are running.
 #[derive(Debug)]
 pub(crate) struct Hub {
     hello: Hello,
+    audio_peers: HashSet<EndpointId>,
+    pub(crate) clipboard: Arc<ClipboardOrder>,
     events: mpsc::UnboundedSender<SessionEvent>,
-    active: HashMap<EndpointId, Arc<Session>>,
+    pub(crate) active: HashMap<EndpointId, Arc<Session>>,
     /// One dial loop per peer: a second would keep replacing the first's connection.
     pub(crate) dialers: HashMap<EndpointId, Dialer>,
     /// Last actionable connection issue reported per peer, to avoid spamming on retries.
     issues: HashMap<EndpointId, PeerIssue>,
+    // Only the most recent handshake for this peer and sharing run can
+    // register a session or report a failure.
+    attempts: HashMap<EndpointId, Arc<()>>,
 }
 
 impl Hub {
@@ -570,7 +705,9 @@ impl Hub {
     }
 
     pub(crate) fn unpair(&mut self, peer: &EndpointId) {
+        self.attempts.remove(peer);
         self.issues.remove(peer);
+        self.audio_peers.remove(peer);
         if let Some(session) = self.active.remove(peer) {
             session.close_with(crate::NOT_PAIRED_CODE, b"unpaired");
             // Report the disconnect here before aborting any dialer task (which runs
@@ -610,9 +747,11 @@ pub(crate) fn start(
     shared: Arc<Shared>,
     endpoint: Endpoint,
     hello: Hello,
+    audio_peers: HashSet<EndpointId>,
 ) -> mpsc::UnboundedReceiver<SessionEvent> {
     let (events, rx) = mpsc::unbounded_channel();
     let own = endpoint.id();
+    let mut sessions = shared.sessions.lock().unwrap();
     let dialers = shared
         .store
         .peer_ids()
@@ -620,13 +759,17 @@ pub(crate) fn start(
         .filter(|peer| should_dial(own, *peer))
         .map(|peer| (peer, spawn_dialer(shared.clone(), endpoint.clone(), peer)))
         .collect();
-    let old = shared.sessions.lock().unwrap().replace(Hub {
+    let old = sessions.replace(Hub {
         hello,
+        audio_peers,
         events,
         active: HashMap::new(),
+        clipboard: Arc::default(),
         dialers,
         issues: HashMap::new(),
+        attempts: HashMap::new(),
     });
+    drop(sessions);
     if let Some(old) = old {
         old.close_all();
     }
@@ -680,7 +823,7 @@ async fn dial_loop(shared: Arc<Shared>, endpoint: Endpoint, peer: EndpointId, wa
             return;
         }
         let started = Instant::now();
-        if let Err(e) = dial(&shared, &endpoint, peer).await {
+        if let Err(e) = dial(&shared, &endpoint, peer, Some(&wake)).await {
             tracing::debug!(peer = %peer.fmt_short(), "session attempt failed: {e:#}");
         }
         if !shared.allowed.read().unwrap().contains(&peer) {
@@ -723,21 +866,61 @@ fn is_not_paired_connect_err(err: &ConnectError) -> bool {
     }
 }
 
-fn report_issue(shared: &Shared, peer: EndpointId, issue: PeerIssue) {
-    if !shared.allowed.read().unwrap().contains(&peer) {
-        return;
+struct Attempt {
+    audio: bool,
+    hello: Hello,
+    token: Arc<()>,
+    clipboard: Arc<ClipboardOrder>,
+}
+
+impl Attempt {
+    fn begin(shared: &Shared, peer: EndpointId, dialer: Option<&Arc<Notify>>) -> Result<Self> {
+        let mut sessions = shared.sessions.lock().unwrap();
+        let hub = sessions.as_mut().context("sessions are not running")?;
+        anyhow::ensure!(
+            shared.allowed.read().unwrap().contains(&peer),
+            "peer unpaired"
+        );
+        if let Some(wake) = dialer {
+            // An abort can race a task already polling when sharing restarts.
+            anyhow::ensure!(
+                hub.dialers
+                    .get(&peer)
+                    .is_some_and(|d| Arc::ptr_eq(&d.wake, wake)),
+                "superseded dialer"
+            );
+            anyhow::ensure!(!hub.active.contains_key(&peer), "already connected");
+        }
+        let token = Arc::new(());
+        hub.attempts.insert(peer, token.clone());
+        Ok(Self {
+            audio: hub.audio_peers.contains(&peer),
+            hello: hub.hello.clone(),
+            token,
+            clipboard: hub.clipboard.clone(),
+        })
     }
-    let events = {
-        let mut hub = shared.sessions.lock().unwrap();
-        let Some(hub) = hub.as_mut() else { return };
-        if hub.issues.get(&peer) == Some(&issue) {
+
+    fn current(&self, hub: &Hub, peer: EndpointId) -> bool {
+        hub.attempts
+            .get(&peer)
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+    }
+
+    fn report(&self, shared: &Shared, peer: EndpointId, issue: PeerIssue) {
+        let mut sessions = shared.sessions.lock().unwrap();
+        let Some(hub) = sessions.as_mut() else { return };
+        if !self.current(hub, peer)
+            || !shared.allowed.read().unwrap().contains(&peer)
+            || hub.active.contains_key(&peer)
+            || hub.issues.get(&peer) == Some(&issue)
+        {
             return;
         }
         hub.issues.insert(peer, issue.clone());
-        hub.events.clone()
-    };
-    tracing::warn!(peer = %peer.fmt_short(), "{issue}");
-    let _ = events.send(SessionEvent::PeerIssue { peer, issue });
+        tracing::warn!(peer = %peer.fmt_short(), "{issue}");
+        let _ = hub.events.send(SessionEvent::PeerIssue { peer, issue });
+    }
 }
 
 impl std::fmt::Display for PeerIssue {
@@ -771,12 +954,14 @@ pub(crate) async fn dial(
     shared: &Arc<Shared>,
     endpoint: &Endpoint,
     peer: EndpointId,
+    dialer: Option<&Arc<Notify>>,
 ) -> Result<()> {
+    let attempt = Attempt::begin(shared, peer, dialer)?;
     let conn = match timeout(CONNECT_TIMEOUT, endpoint.connect(peer, SESSION_ALPN)).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(e)) => {
             if is_not_paired_connect_err(&e) {
-                report_issue(shared, peer, PeerIssue::NotPaired);
+                attempt.report(shared, peer, PeerIssue::NotPaired);
             }
             return Err(e.into());
         }
@@ -784,44 +969,35 @@ pub(crate) async fn dial(
     };
     let handshake = async {
         let (mut send, mut recv) = conn.open_bi().await?;
-        let hello = our_hello(shared)?;
-        let (remote, features) = handshake(&mut send, &mut recv, &hello).await?;
-        Ok::<_, anyhow::Error>((send, recv, remote, features, hello.screens))
+        let (remote, features) =
+            handshake(&mut send, &mut recv, &attempt.hello, attempt.audio).await?;
+        Ok::<_, anyhow::Error>((send, recv, remote, features))
     }
     .await;
-    let (send, recv, remote, features, screens) = match handshake {
+    let (send, recv, remote, features) = match handshake {
         Ok(ok) => ok,
         Err(e) => {
             if let Some(issue) = e.downcast_ref::<PeerIssue>() {
-                report_issue(shared, peer, issue.clone());
+                attempt.report(shared, peer, issue.clone());
             } else if conn
                 .close_reason()
                 .as_ref()
                 .is_some_and(is_not_paired_close)
             {
-                report_issue(shared, peer, PeerIssue::NotPaired);
+                attempt.report(shared, peer, PeerIssue::NotPaired);
             }
             conn.close(0u32.into(), b"handshake failed");
             return Err(e);
         }
     };
-    run(shared, conn, send, recv, remote, features, screens).await
-}
-
-fn our_hello(shared: &Shared) -> Result<Hello> {
-    shared
-        .sessions
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|hub| hub.hello.clone())
-        .context("sessions are not running")
+    run(shared, conn, send, recv, remote, features, attempt).await
 }
 
 async fn handshake(
     send: &mut SendStream,
     recv: &mut RecvStream,
     ours: &Hello,
+    audio: bool,
 ) -> Result<(Hello, Negotiated)> {
     // Both sides write first so even a protocol 13 peer can show both versions.
     write_frame(send, &Greeting::Hello(ours.clone())).await?;
@@ -836,12 +1012,12 @@ async fn handshake(
         }
         .into());
     }
-    write_frame(send, &features::SUPPORTED).await?;
+    write_frame(send, &features::offer(audio)).await?;
     let offer = timeout(HELLO_TIMEOUT, read_payload(recv))
         .await
         .context("timed out waiting for feature offer")??
         .context("peer closed before feature negotiation")?;
-    match Negotiated::negotiate(&offer) {
+    match Negotiated::negotiate_for(&offer, audio) {
         Ok(features) => Ok((hello, features)),
         Err(legato_proto::DecodeError::RequiredFeature(feature)) => {
             // Either side can read the other's offer before its own has
@@ -866,20 +1042,27 @@ async fn run(
     mut recv: RecvStream,
     remote: Hello,
     features: Negotiated,
-    announced: Screens,
+    attempt: Attempt,
 ) -> Result<()> {
     let peer = conn.remote_id();
     let (control, mut outgoing) = mpsc::unbounded_channel();
+    let audio = features
+        .supports(features::AUDIO)
+        .then(|| Arc::new(crate::audio::Inbox::new()));
     let session = Arc::new(Session {
+        audio: audio.clone(),
         peer,
         remote,
         features,
         conn: conn.clone(),
         control,
+        events: RwLock::new(None),
+        active: AtomicBool::new(true),
+        clipboard: attempt.clipboard.clone(),
         datagram_failed: AtomicBool::new(false),
         blobs: std::sync::Mutex::new(HashMap::new()),
     });
-    let events = {
+    {
         let mut hub = shared.sessions.lock().unwrap();
         let hub = hub.as_mut().context("sessions are not running")?;
         // Unpairing during the handshake found no session to close: check again here,
@@ -888,6 +1071,15 @@ async fn run(
             conn.close(crate::NOT_PAIRED_CODE.into(), b"unpaired");
             bail!("{} was unpaired during the handshake", peer.fmt_short());
         }
+        if audio.is_some() && !hub.audio_peers.contains(&peer) {
+            conn.close(0u32.into(), b"audio selection changed");
+            bail!("audio selection changed during the handshake");
+        }
+        if !attempt.current(hub, peer) {
+            conn.close(0u32.into(), b"superseded handshake");
+            bail!("superseded handshake");
+        }
+        *session.events.write().unwrap() = Some(hub.events.clone());
         hub.issues.remove(&peer);
         if let Some(old) = hub.active.insert(peer, session.clone()) {
             old.close();
@@ -900,12 +1092,11 @@ async fn run(
             });
         }
         // A display change during the handshake must not be lost before registration.
-        if hub.hello.screens != announced {
+        if hub.hello.screens != attempt.hello.screens {
             session.send(Control::Screens(hub.hello.screens.clone()));
         }
         let _ = hub.events.send(SessionEvent::Connected(session.clone()));
-        hub.events.clone()
-    };
+    }
     let initial_path = session.path();
 
     // Run each session loop on its own task so datagram bursts do not repeatedly
@@ -913,7 +1104,7 @@ async fn run(
     let mut tasks: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
     tasks.spawn({
         let conn = conn.clone();
-        let events = events.clone();
+        let session = session.clone();
         async move {
             let mut stream = conn.paths_stream();
             let mut last_kind = initial_path.map(|(k, _)| k);
@@ -922,7 +1113,7 @@ async fn run(
                 let kind = current.map(|(k, _)| k);
                 if kind != last_kind {
                     last_kind = kind;
-                    let _ = events.send(SessionEvent::PathChanged {
+                    session.publish(SessionEvent::PathChanged {
                         peer,
                         path: current,
                     });
@@ -933,11 +1124,20 @@ async fn run(
         }
     });
     tasks.spawn({
-        let events = events.clone();
+        let session = session.clone();
+        let audio = audio.clone();
         async move {
             while let Some(frame) = read_payload(&mut recv).await? {
-                if let Some(msg) = Control::decode(&frame, features)? {
-                    let _ = events.send(SessionEvent::Control { peer, msg });
+                match Control::decode(&frame, features)? {
+                    Some(Control::Audio(signal)) => {
+                        if let Some(inbox) = &audio {
+                            inbox.signal(signal);
+                        }
+                    }
+                    Some(msg) => {
+                        session.publish(SessionEvent::Control { peer, msg });
+                    }
+                    None => {}
                 }
             }
             Ok(())
@@ -945,13 +1145,19 @@ async fn run(
     });
     tasks.spawn({
         let conn = conn.clone();
-        let events = events.clone();
+        let session = session.clone();
         async move {
             loop {
                 let bytes = conn.read_datagram().await?;
+                if bytes.first() == Some(&legato_proto::audio::TAG) {
+                    if let Some(inbox) = &audio {
+                        inbox.receive(bytes);
+                    }
+                    continue;
+                }
                 match legato_proto::decode_datagram(&bytes) {
                     Ok(msg) => {
-                        let _ = events.send(SessionEvent::Datagram { peer, msg });
+                        session.publish(SessionEvent::Datagram { peer, msg });
                     }
                     Err(e) => tracing::debug!("ignoring bad datagram: {e}"),
                 }
@@ -964,22 +1170,18 @@ async fn run(
         }
         Ok(())
     });
-    let bulk = BulkEvents {
-        shared: shared.clone(),
-        session: session.clone(),
-    };
     let blob_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOBS));
     tasks.spawn({
         let conn = conn.clone();
-        let bulk = bulk.clone();
+        let session = session.clone();
         async move {
             loop {
                 let recv = conn.accept_uni().await?;
-                let bulk = bulk.clone();
+                let session = session.clone();
                 let limit = blob_limit.clone();
                 tokio::spawn(async move {
-                    match receive_blob(peer, recv, limit, features).await {
-                        Ok(event) => bulk.publish(event),
+                    match receive_blob(&session, recv, limit).await {
+                        Ok(event) => session.publish(event),
                         Err(e) => tracing::debug!("receiving blob failed: {e:#}"),
                     }
                 });
@@ -988,6 +1190,7 @@ async fn run(
     });
     let file_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FILES));
     tasks.spawn({
+        let session = session.clone();
         let conn = conn.clone();
         async move {
             loop {
@@ -997,7 +1200,7 @@ async fn run(
                     .await
                     .expect("file semaphore never closes");
                 let (reply, mut recv) = conn.accept_bi().await?;
-                let bulk = bulk.clone();
+                let session = session.clone();
                 tokio::spawn(async move {
                     match timeout(
                         HELLO_TIMEOUT,
@@ -1006,13 +1209,20 @@ async fn run(
                     .await
                     {
                         Ok(Ok(header)) if features.allows_file(header.purpose) => {
+                            if header.purpose == legato_proto::FilePurpose::Clipboard
+                                && !session.begin_copy(header.batch, true)
+                            {
+                                tracing::debug!("discarding superseded clipboard file");
+                                return;
+                            }
                             let file = IncomingFile {
+                                session: Arc::downgrade(&session),
                                 header,
                                 recv: Some(recv),
                                 reply: Some(reply),
                                 permit: Some(permit),
                             };
-                            bulk.publish(SessionEvent::File { peer, file });
+                            session.publish(SessionEvent::File { peer, file });
                         }
                         Ok(Ok(_)) => tracing::debug!("ignoring unnegotiated file transfer"),
                         error => {
@@ -1034,7 +1244,7 @@ async fn run(
         .close_reason()
         .as_ref()
         .is_some_and(is_not_paired_close);
-    conn.close(0u32.into(), b"bye");
+    session.close_with(0, b"bye");
 
     let reason = if peer_unpaired {
         "the other device unpaired this one".to_string()
@@ -1061,40 +1271,18 @@ async fn run(
         }
     };
     if still_active && peer_unpaired {
-        report_issue(shared, peer, PeerIssue::NotPaired);
+        attempt.report(shared, peer, PeerIssue::NotPaired);
     }
     result
 }
 
-/// A detached reader can finish from buffered bytes after its connection
-/// closes. Publish under the same lock as disconnect/replacement, and only
-/// for the exact session that negotiated the transfer.
-#[derive(Clone)]
-pub(crate) struct BulkEvents {
-    pub(crate) shared: Arc<Shared>,
-    pub(crate) session: Arc<Session>,
-}
-
-impl BulkEvents {
-    pub(crate) fn publish(&self, event: SessionEvent) {
-        let sessions = self.shared.sessions.lock().unwrap();
-        if let Some(hub) = sessions.as_ref()
-            && hub
-                .active
-                .get(&self.session.peer)
-                .is_some_and(|s| Arc::ptr_eq(s, &self.session))
-        {
-            let _ = hub.events.send(event);
-        }
-    }
-}
-
 async fn receive_blob(
-    peer: EndpointId,
+    session: &Session,
     mut recv: RecvStream,
     limit: Arc<Semaphore>,
-    features: Negotiated,
 ) -> Result<SessionEvent> {
+    let features = session.features;
+    let peer = session.peer;
     let mut tag = [0u8; 1];
     timeout(HELLO_TIMEOUT, recv.read_exact(&mut tag))
         .await
@@ -1107,7 +1295,9 @@ async fn receive_blob(
         timeout(HELLO_TIMEOUT, recv.read_exact(&mut track))
             .await
             .context("timed out reading video track")??;
+        let generation = timeout(HELLO_TIMEOUT, recv.read_u64_le()).await??;
         let video = IncomingVideo {
+            generation,
             track: track[0],
             recv,
         };
@@ -1116,9 +1306,7 @@ async fn receive_blob(
     if tag[0] != legato_proto::blob::CLIPBOARD || !features.supports(features::CLIPBOARD) {
         bail!("unsupported blob tag {}", tag[0]);
     }
-    let _permit = timeout(BLOB_TIMEOUT, limit.acquire_owned())
-        .await
-        .context("timed out waiting for blob slot")??;
+    let generation = timeout(HELLO_TIMEOUT, recv.read_u64_le()).await??;
     let mut len = [0u8; 8];
     timeout(HELLO_TIMEOUT, recv.read_exact(&mut len))
         .await
@@ -1128,13 +1316,28 @@ async fn receive_blob(
         let _ = recv.stop(1u32.into());
         bail!("blob of {len} bytes is too large");
     }
+    if !session.begin_copy(generation, false) {
+        bail!("superseded clipboard blob");
+    }
+    let _permit = timeout(BLOB_TIMEOUT, limit.acquire_owned())
+        .await
+        .context("timed out waiting for blob slot")??;
+    anyhow::ensure!(
+        session.current_copy(generation),
+        "superseded clipboard blob"
+    );
     let data = timeout(BLOB_TIMEOUT, recv.read_to_end(len as usize))
         .await
         .context("timed out reading blob")??;
     if data.len() as u64 != len {
         bail!("blob ended early: expected {len} bytes, got {}", data.len());
     }
+    anyhow::ensure!(
+        session.current_copy(generation),
+        "superseded clipboard blob"
+    );
     Ok(SessionEvent::Blob {
+        generation,
         peer,
         tag: tag[0],
         data,
@@ -1149,8 +1352,8 @@ impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let shared = &self.0;
         let peer = conn.remote_id();
-        let hello = match our_hello(shared) {
-            Ok(hello) => hello,
+        let attempt = match Attempt::begin(shared, peer, None) {
+            Ok(attempt) => attempt,
             Err(_) => {
                 conn.close(1u32.into(), b"not sharing input right now");
                 return Ok(());
@@ -1158,11 +1361,11 @@ impl ProtocolHandler for Handler {
         };
         let handshake = async {
             let (mut send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await??;
-            match handshake(&mut send, &mut recv, &hello).await {
+            match handshake(&mut send, &mut recv, &attempt.hello, attempt.audio).await {
                 Ok((remote, features)) => Ok((send, recv, remote, features)),
                 Err(e) => {
                     if let Some(issue) = e.downcast_ref::<PeerIssue>() {
-                        report_issue(shared, peer, issue.clone());
+                        attempt.report(shared, peer, issue.clone());
                         let _ = send.finish();
                         let _ = timeout(MISMATCH_GRACE, conn.closed()).await;
                     }
@@ -1173,16 +1376,7 @@ impl ProtocolHandler for Handler {
         .await;
         let result = match handshake {
             Ok((send, recv, remote, features)) => {
-                run(
-                    shared,
-                    conn.clone(),
-                    send,
-                    recv,
-                    remote,
-                    features,
-                    hello.screens,
-                )
-                .await
+                run(shared, conn.clone(), send, recv, remote, features, attempt).await
             }
             Err(e) => Err(e),
         };

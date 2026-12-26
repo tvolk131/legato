@@ -33,10 +33,16 @@ async fn legato_run_injects_what_the_controller_sends() {
         .unwrap()
         .bounds;
     let start = Point::new(main.x + 200.0, main.y + 200.0);
-    assert!(session.send(Control::Enter { seq: 1, pos: start }));
+    assert!(session.send(Control::Enter {
+        visit: 1,
+        seq: 1,
+        pos: start
+    }));
     for i in 1..=10u32 {
         tokio::time::sleep(Duration::from_millis(10)).await;
         session.send_datagram(&Datagram::Motion {
+            visit: 1,
+            after: 1,
             seq: 1 + i,
             pos: Point::new(start.x + 10.0 * i as f64, start.y),
         });
@@ -46,6 +52,7 @@ async fn legato_run_injects_what_the_controller_sends() {
 
     // Put the cursor back and let go before asserting.
     session.send(Control::Enter {
+        visit: 2,
         seq: 100,
         pos: original,
     });

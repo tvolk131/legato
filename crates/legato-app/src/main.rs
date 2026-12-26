@@ -114,9 +114,9 @@ pub enum Message {
     ShowDisplay(EndpointId),
     StopDisplay,
     ViewerOpened(window::Id),
-    ViewerHandle(Option<u64>),
+    ViewerHandle(window::Id, Option<u64>),
     /// The viewer has pictures to show (or has stopped having them).
-    ViewerShowing(bool),
+    ViewerShowing(Option<u64>),
     /// Wake the UI even if neither video nor the local pointer moved. The view reads
     /// the latest watch value, so a queued notification cannot restore an old shape.
     ViewerCursorChanged,
@@ -130,14 +130,15 @@ pub enum Message {
     ViewerChanged(window::Id, Option<iced::Point>, Option<Size>),
     ViewerScale(window::Id, f32),
     /// No move or resize for a moment: act on the latest. Carries the change it's for.
-    ViewerSettled(u64),
-    ViewerStats(Option<legato_engine::ViewerStats>),
+    ViewerSettled(window::Id, u64),
+    ViewerStats,
     /// The system's light or dark appearance, at startup and whenever it changes.
     SystemTheme(iced::theme::Mode),
 }
 
 /// The window showing a Mac's extra display.
 struct Viewer {
+    generation: u64,
     peer: EndpointId,
     window: window::Id,
     /// The Mac's pictures, and whether the first has come.
@@ -347,9 +348,7 @@ impl App {
                     platform::show_in_dock(false);
                 }
                 if let Some(viewer) = self.viewer.take_if(|v| v.window == id) {
-                    self.engine.set_viewer_window(None);
-                    self.engine.set_viewer_area(None);
-                    self.engine.stop_extend(viewer.peer);
+                    self.engine.stop_extend(viewer.generation);
                     self.model.viewing = None;
                 }
             }
@@ -686,9 +685,7 @@ impl App {
                 }
                 // Showing already: start over with the new choices.
                 let restart = self.viewer.take().map(|viewer| {
-                    self.engine.set_viewer_window(None);
-                    self.engine.set_viewer_area(None);
-                    self.engine.stop_extend(viewer.peer);
+                    self.engine.stop_extend(viewer.generation);
                     window::close(viewer.window)
                 });
                 return Task::batch(
@@ -705,15 +702,19 @@ impl App {
                 viewer.size = size.or(viewer.size);
                 viewer.changes += 1;
                 let changes = viewer.changes;
-                return Task::perform(after(SETTLE), move |()| Message::ViewerSettled(changes));
+                return Task::perform(after(SETTLE), move |()| Message::ViewerSettled(id, changes));
             }
             Message::ViewerScale(id, scale) => {
                 if let Some(viewer) = self.viewer.as_mut().filter(|v| v.window == id) {
                     viewer.scale = scale;
                 }
             }
-            Message::ViewerSettled(changes) => {
-                let Some(viewer) = self.viewer.as_mut().filter(|v| v.changes == changes) else {
+            Message::ViewerSettled(id, changes) => {
+                let Some(viewer) = self
+                    .viewer
+                    .as_mut()
+                    .filter(|v| v.window == id && v.changes == changes)
+                else {
                     return Task::none();
                 };
                 let (Some(position), Some(size)) = (viewer.position, viewer.size) else {
@@ -726,7 +727,7 @@ impl App {
                     (size.width * s) as f64,
                     (size.height * s) as f64,
                 );
-                self.engine.set_viewer_area(Some(area));
+                self.engine.set_viewer_area(viewer.generation, Some(area));
                 let shown = (area.width as u32, area.height as u32);
                 let wanted = legato_core::extend::usable_size(
                     self.model.config.extend.size_for(shown).0,
@@ -734,7 +735,8 @@ impl App {
                 );
                 if wanted != viewer.asked {
                     viewer.asked = wanted;
-                    self.engine.resize_extend(viewer.peer, wanted.0, wanted.1);
+                    self.engine
+                        .resize_extend(viewer.generation, wanted.0, wanted.1);
                 }
             }
             Message::StopDisplay => {
@@ -763,19 +765,24 @@ impl App {
                     let _ = w;
                     None
                 })
-                .map(Message::ViewerHandle);
+                .map(move |handle| Message::ViewerHandle(id, handle));
                 return Task::batch([handle, scale].into_iter().chain(full_screen));
             }
-            Message::ViewerHandle(handle) => {
-                self.engine.set_viewer_window(handle);
-                if let (Some(viewer), Some(handle)) = (&mut self.viewer, handle) {
+            Message::ViewerHandle(id, handle) => {
+                let Some(viewer) = self.viewer.as_mut().filter(|v| v.window == id) else {
+                    return Task::none();
+                };
+                self.engine.set_viewer_window(viewer.generation, handle);
+                if let Some(handle) = handle {
                     viewer.repaint =
                         platform::repaint_on_new_pictures(handle, viewer.pictures.clone());
                 }
             }
-            Message::ViewerShowing(showing) => {
-                if let Some(viewer) = &mut self.viewer {
-                    viewer.showing = showing;
+            Message::ViewerShowing(generation) => {
+                if let Some(viewer) = &mut self.viewer
+                    && viewer.pictures.borrow().as_ref().map(|f| f.generation) == generation
+                {
+                    viewer.showing = generation == Some(viewer.generation);
                 }
             }
             Message::ViewerCursorChanged => {}
@@ -790,9 +797,13 @@ impl App {
                     return self.update(Message::Stats(!self.model.config.extend.stats));
                 }
             }
-            Message::ViewerStats(stats) => {
+            Message::ViewerStats => {
                 if let Some(viewer) = &mut self.viewer {
-                    viewer.stats = stats;
+                    viewer.stats = if viewer.showing {
+                        *self.engine.viewer_stats().borrow()
+                    } else {
+                        None
+                    };
                 }
             }
             Message::ToggleFullscreen(id) => {
@@ -836,10 +847,13 @@ impl App {
             ),
         };
         let (w, h) = extend.size_for(shown);
-        if let Err(e) = self.engine.extend(peer, w, h) {
-            self.notify(format!("Couldn't show the display: {e:#}"));
-            return Task::none();
-        }
+        let generation = match self.engine.extend(peer, w, h) {
+            Ok(generation) => generation,
+            Err(e) => {
+                self.notify(format!("Couldn't show the display: {e:#}"));
+                return Task::none();
+            }
+        };
         let position = match &target {
             Some(d) => {
                 let c = d.bounds.center();
@@ -857,6 +871,7 @@ impl App {
             ..Default::default()
         });
         self.viewer = Some(Viewer {
+            generation,
             peer,
             window: id,
             pictures: self.engine.viewer_frames(),
@@ -961,10 +976,16 @@ impl App {
             }
             Status::Error(e) => self.notify(format!("Sharing stopped: {e}")),
             Status::Extended { .. } => {}
-            Status::ExtendEnded { id, reason } => {
-                if let Some(viewer) = self.viewer.take_if(|v| v.peer == id) {
+            Status::ExtendEnded {
+                id,
+                generation,
+                reason,
+            } => {
+                if let Some(viewer) = self
+                    .viewer
+                    .take_if(|v| v.peer == id && v.generation == generation)
+                {
                     self.model.viewing = None;
-                    self.engine.set_viewer_window(None);
                     let name = self.model.name_of(&id);
                     if !reason.is_empty() {
                         self.notify(format!("\"{name}\" stopped its display: {reason}"));
@@ -1201,12 +1222,14 @@ fn status_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
 /// always went first, so the picture froze. New pictures repaint just the viewer instead
 /// (see [`platform::repaint_on_new_pictures`]); elsewhere they still come through here.
 fn frames_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
-    let engine = engine.0.clone();
+    frame_updates(engine.0.viewer_frames())
+}
+
+fn frame_updates(mut frames: viewer::Source) -> impl Stream<Item = Message> {
     iced::stream::channel(1, async move |mut out| {
-        let mut frames = engine.viewer_frames();
         let mut showing = None;
         loop {
-            let now = frames.borrow_and_update().is_some();
+            let now = frames.borrow_and_update().as_ref().map(|f| f.generation);
             if (showing != Some(now) || !cfg!(windows))
                 && out.send(Message::ViewerShowing(now)).await.is_err()
             {
@@ -1221,9 +1244,7 @@ fn frames_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
 }
 
 fn stats_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
-    watch_stream(engine.0.viewer_stats(), |stats| {
-        Message::ViewerStats(*stats)
-    })
+    watch_stream(engine.0.viewer_stats(), |_| Message::ViewerStats)
 }
 
 fn cursor_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {

@@ -39,8 +39,14 @@ impl Update {
     }
 }
 
+struct Active {
+    session: Arc<Session>,
+    generation: u64,
+    changes: watch::Sender<Changes>,
+}
+
 pub(super) struct Display {
-    active: Option<(Arc<Session>, watch::Sender<Changes>)>,
+    active: Option<Active>,
     starts: watch::Sender<Option<Start>>,
     worker: tokio::task::JoinHandle<()>,
 }
@@ -83,8 +89,18 @@ impl Display {
         clear: impl FnOnce(),
     ) {
         let (sender, changes) = watch::channel(Changes::default());
-        if self.active.replace((session.clone(), sender)).is_some() {
+        if let Some(old) = self.active.replace(Active {
+            session: session.clone(),
+            generation,
+            changes: sender,
+        }) {
             clear();
+            if old.session.peer != session.peer {
+                old.session.send(Control::ExtendStop {
+                    generation: old.generation,
+                    reason: "another device requested the display".into(),
+                });
+            }
         }
         self.starts.send_replace(Some(Start {
             session,
@@ -95,10 +111,12 @@ impl Display {
         }));
     }
 
-    pub fn stop(&mut self, peer: EndpointId, clear: impl FnOnce()) {
+    pub fn stop(&mut self, peer: EndpointId, generation: Option<u64>, clear: impl FnOnce()) {
         if self
             .active
-            .take_if(|(session, _)| session.peer == peer)
+            .take_if(|active| {
+                active.session.peer == peer && generation.is_none_or(|g| active.generation == g)
+            })
             .is_some()
         {
             self.starts.send_replace(None);
@@ -107,46 +125,63 @@ impl Display {
     }
 
     pub fn apply(&mut self, update: Update, capture: &Capture, ctx: &Ctx) {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session.is_active())
+        {
+            return;
+        }
         let Some(result) = update.current() else {
             return;
         };
         match result {
             Ok(command) => capture.send(command),
             Err(reason) => {
-                if let Some((session, _)) = self.active.take() {
+                if let Some(Active {
+                    session,
+                    generation,
+                    ..
+                }) = self.active.take()
+                {
                     self.starts.send_replace(None);
                     ctx.status(Status::Problem(format!(
                         "Couldn't show an extra display on \"{}\": {reason}",
                         session.remote.name
                     )));
-                    session.send(Control::ExtendStop { reason });
+                    session.send(Control::ExtendStop { generation, reason });
                 }
             }
         }
     }
 
-    fn change(&self, peer: EndpointId, edit: impl FnOnce(&mut Changes)) {
-        if let Some((session, changes)) = &self.active
-            && session.peer == peer
+    fn change(&self, peer: EndpointId, generation: Option<u64>, edit: impl FnOnce(&mut Changes)) {
+        if let Some(active) = &self.active
+            && active.session.peer == peer
+            && generation.is_none_or(|g| g == active.generation)
         {
-            changes.send_modify(edit);
+            active.changes.send_modify(edit);
         }
     }
 
-    pub fn resize(&self, peer: EndpointId, request: ExtendRequest) {
-        self.change(peer, |changes| changes.resize = Some(request));
+    pub fn resize(&self, peer: EndpointId, generation: u64, request: ExtendRequest) {
+        self.change(peer, Some(generation), |changes| {
+            changes.resize = Some(request)
+        });
     }
 
-    pub fn arrange(&self, peer: EndpointId, origin: Point, picture: Rect) {
-        self.change(peer, |changes| changes.placement = Some((origin, picture)));
+    pub fn arrange(&self, peer: EndpointId, generation: u64, origin: Point, picture: Rect) {
+        self.change(peer, Some(generation), |changes| {
+            changes.placement = Some((origin, picture))
+        });
     }
 
     pub fn set_relayed(&self, peer: EndpointId, relayed: bool) {
-        self.change(peer, |changes| changes.relayed = Some(relayed));
+        self.change(peer, None, |changes| changes.relayed = Some(relayed));
     }
 
-    pub fn keyframe(&self, peer: EndpointId, track: u8) {
-        self.change(peer, |changes| {
+    pub fn keyframe(&self, peer: EndpointId, generation: u64, track: u8) {
+        self.change(peer, Some(generation), |changes| {
             if let Some(count) = changes.keyframes.get_mut(track as usize) {
                 *count = count.wrapping_add(1);
             }
@@ -170,11 +205,12 @@ impl Start {
 
     async fn run(mut self, engine: &Engine) {
         let owner = self.changes.clone();
+        let session = self.session.clone();
         let mut host = match Host::start(
             self.session.clone(),
             self.request,
             self.generation,
-            move || owner.has_changed().is_ok(),
+            move || owner.has_changed().is_ok() && session.is_active(),
         )
         .await
         {
@@ -262,18 +298,22 @@ mod tests {
             result: Err("old startup failed".into()),
         };
         let mut cleared = 0;
-        display.stop(peer, || cleared += 1);
+        display.stop(peer, Some(1), || cleared += 1);
         display.start(session.clone(), machine, 2, request, || panic!());
         display.start(session.clone(), machine, 3, request, || cleared += 1);
         assert_eq!(cleared, 2);
         assert!(stale.current().is_none());
         let resized = Extend::default().request_for(3840, 2160);
-        display.resize(peer, request);
-        display.resize(peer, resized);
-        display.keyframe(peer, 1);
-        display.keyframe(peer, 255);
+        display.resize(peer, 3, request);
+        display.resize(peer, 3, resized);
+        display.keyframe(peer, 3, 1);
+        display.keyframe(peer, 3, 255);
+        display.stop(peer, Some(2), || panic!("old stop"));
+        display.resize(peer, 2, request);
+        display.keyframe(peer, 2, 1);
+        display.arrange(peer, 2, Point::default(), Rect::new(1., 1., 1., 1.));
         display.set_relayed(peer, true);
-        display.stop(nodes[0].id(), || panic!());
+        display.stop(nodes[0].id(), None, || panic!());
         assert!(starts.try_recv().is_err());
         resume.send(()).unwrap();
         let (latest, done) = timeout(Duration::from_secs(5), starts.recv())
@@ -283,6 +323,7 @@ mod tests {
         assert_eq!(latest.generation, 3);
         let changes = *latest.changes.borrow();
         assert_eq!(changes.resize, Some(resized));
+        assert_eq!(changes.placement, None);
         assert_eq!(changes.keyframes, [0, 1]);
         assert_eq!(changes.relayed, Some(true));
         let update = Update {

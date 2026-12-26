@@ -1,4 +1,4 @@
-//! Protocol 14 feature negotiation. IDs are permanent integers so an older
+//! Feature negotiation. IDs are permanent integers so an older
 //! peer can read a newer offer without decoding an unknown Postcard variant.
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +13,7 @@ pub const LAYOUT: Feature = Feature(2);
 pub const CLIPBOARD: Feature = Feature(3);
 pub const FILES: Feature = Feature(4);
 pub const DISPLAY: Feature = Feature(5);
-/// Reserved until end-to-end routing is implemented. Do not advertise just
-/// because the OS can capture or play audio.
+/// Only offered to explicitly selected peers for the current sharing run.
 pub const AUDIO: Feature = Feature(6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,12 +24,16 @@ pub struct VersionRange {
 }
 
 impl VersionRange {
-    const fn v1(feature: Feature) -> Self {
+    const fn exact(feature: Feature, version: u16) -> Self {
         Self {
             feature,
-            min: 1,
-            max: 1,
+            min: version,
+            max: version,
         }
+    }
+
+    const fn v1(feature: Feature) -> Self {
+        Self::exact(feature, 1)
     }
 
     fn common(self, other: Self) -> Option<u16> {
@@ -41,12 +44,22 @@ impl VersionRange {
 
 /// Sent as a Postcard sequence after both greetings have passed the core check.
 pub const SUPPORTED: &[VersionRange] = &[
-    VersionRange::v1(INPUT),
+    VersionRange::exact(INPUT, 2),
     VersionRange::v1(LAYOUT),
-    VersionRange::v1(CLIPBOARD),
+    VersionRange::exact(CLIPBOARD, 2),
     VersionRange::v1(FILES),
-    VersionRange::v1(DISPLAY),
+    VersionRange::exact(DISPLAY, 2),
+    VersionRange::v1(AUDIO),
 ];
+
+/// Restrict the local offer before sending it and when intersecting ranges.
+pub fn offer(audio: bool) -> Vec<VersionRange> {
+    SUPPORTED
+        .iter()
+        .copied()
+        .filter(|v| audio || v.feature != AUDIO)
+        .collect()
+}
 
 const MAX_FEATURES: usize = 32;
 
@@ -58,6 +71,11 @@ impl Negotiated {
     /// Parse the peer's offer directly from the bounded frame. Check its
     /// count before allocating or decoding any entries.
     pub fn negotiate(payload: &[u8]) -> Result<Self, DecodeError> {
+        Self::negotiate_for(payload, true)
+    }
+
+    /// Compute the intersection with the same local offer sent on this connection.
+    pub fn negotiate_for(payload: &[u8], audio: bool) -> Result<Self, DecodeError> {
         use DecodeError::Negotiation;
         let (count, mut rest) = postcard::take_from_bytes::<usize>(payload)?;
         if count > MAX_FEATURES {
@@ -75,7 +93,7 @@ impl Negotiated {
                 return Err(Negotiation("duplicate feature range"));
             }
             seen.push(offer.feature);
-            if let Some(i) = index(offer.feature) {
+            if let Some(i) = index(offer.feature).filter(|_| audio || offer.feature != AUDIO) {
                 versions[i] = SUPPORTED[i].common(offer).unwrap_or(0);
             }
         }
@@ -139,7 +157,7 @@ mod tests {
             VersionRange::v1(Feature(500)),
             VersionRange {
                 feature: DISPLAY,
-                min: 2,
+                min: 3,
                 max: 3,
             },
             VersionRange::v1(FILES),
@@ -151,13 +169,30 @@ mod tests {
             },
         ];
         let n = negotiate(&offers).unwrap();
-        assert_eq!(n.version(INPUT), Some(1));
+        assert_eq!(n.version(INPUT), Some(2));
         assert_eq!(n.version(LAYOUT), Some(1));
         for feature in [Feature(500), DISPLAY, CLIPBOARD, AUDIO] {
             assert!(!n.supports(feature));
         }
         assert!(n.allows_file(FilePurpose::Drop));
         assert!(!n.allows_file(FilePurpose::Clipboard));
+    }
+
+    #[test]
+    fn generationless_clipboard_and_display_are_independently_disabled() {
+        for legacy in [CLIPBOARD, DISPLAY] {
+            let mut offers = SUPPORTED.to_vec();
+            *offers.iter_mut().find(|r| r.feature == legacy).unwrap() = VersionRange::v1(legacy);
+            let n = negotiate(&offers).unwrap();
+            assert!(!n.supports(legacy));
+            for feature in [DISPLAY, CLIPBOARD] {
+                if feature != legacy {
+                    assert_eq!(n.version(feature), Some(2));
+                }
+            }
+            assert!(n.allows_file(FilePurpose::Send));
+            assert_eq!(n.allows_file(FilePurpose::Clipboard), legacy != CLIPBOARD);
+        }
     }
 
     #[test]
@@ -182,6 +217,12 @@ mod tests {
         }
         assert!(matches!(
             negotiate(&SUPPORTED[1..]),
+            Err(DecodeError::RequiredFeature("input"))
+        ));
+        let mut incompatible = SUPPORTED.to_vec();
+        incompatible[0] = VersionRange::v1(INPUT);
+        assert!(matches!(
+            negotiate(&incompatible),
             Err(DecodeError::RequiredFeature("input"))
         ));
         let mut incompatible = SUPPORTED.to_vec();

@@ -192,8 +192,6 @@ pub(crate) struct Inbox {
     batches: HashMap<(EndpointId, u64), Batch>,
     downloads: PathBuf,
     clipboard: PathBuf,
-    /// Last completed clipboard batch directory, removed only once a newer batch replaces it.
-    last_clipboard_dir: Option<PathBuf>,
     done: mpsc::UnboundedSender<Completion>,
     generation: u64,
     cancelled: VecDeque<(EndpointId, u64)>,
@@ -201,6 +199,7 @@ pub(crate) struct Inbox {
 
 #[derive(Debug, Clone)]
 pub(crate) struct IncomingInfo {
+    pub session: std::sync::Weak<Session>,
     pub from: EndpointId,
     pub header: FileHeader,
     generation: u64,
@@ -230,7 +229,6 @@ impl Inbox {
                 batches: HashMap::new(),
                 downloads,
                 clipboard,
-                last_clipboard_dir: None,
                 done,
                 generation: 0,
                 cancelled: VecDeque::new(),
@@ -244,6 +242,7 @@ impl Inbox {
         let destination = self.reserve(from, &file.header);
         let batch = self.batches.get(&(from, file.header.batch));
         let info = IncomingInfo {
+            session: file.session.clone(),
             from,
             header: file.header.clone(),
             generation: batch.map_or(0, |b| b.generation),
@@ -353,20 +352,6 @@ impl Inbox {
         }
         let mut paths = self.batches.remove(&key)?.roots;
         paths.sort();
-        if info.header.purpose == FilePurpose::Clipboard {
-            let current = self.clipboard_batch_dir(info.from, info.header.batch);
-            if let Some(previous) = self.last_clipboard_dir.replace(current.clone())
-                && previous != current
-            {
-                let clipboard_root = self.clipboard.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle
-                        .spawn_blocking(move || remove_clipboard_batch(&clipboard_root, &previous));
-                } else {
-                    remove_clipboard_batch(&clipboard_root, &previous);
-                }
-            }
-        }
         Some(Received {
             from: info.from,
             batch: info.header.batch,
@@ -380,6 +365,13 @@ impl Inbox {
             .join(from.to_string())
             .join(batch.to_string())
     }
+}
+
+/// Called on the clipboard thread only once the OS accepts the next file
+/// list. A stale or failed completion must never delete the live paste target.
+pub(crate) fn retire_clipboard_batch(from: EndpointId, batch: u64) {
+    let root = std::env::temp_dir().join("legato-clipboard");
+    remove_clipboard_batch(&root, &root.join(from.to_string()).join(batch.to_string()));
 }
 
 /// Removes one known-finished clipboard batch directory and its parent peer dir if empty.
@@ -555,9 +547,17 @@ async fn prepare(
 
 /// Sends files (and folders) to a peer as one batch.
 pub async fn send(session: &Session, paths: &[PathBuf], purpose: FilePurpose) -> Result<u64> {
+    send_batch(session, paths, purpose, Session::next_transfer_id()).await
+}
+
+pub(crate) async fn send_batch(
+    session: &Session,
+    paths: &[PathBuf],
+    purpose: FilePurpose,
+    batch: u64,
+) -> Result<u64> {
     let paths = paths.to_vec();
     let files = prepare(purpose, move || collect(&paths)).await?;
-    let batch = rand_batch();
     let count = files.len().try_into().context("too many files")?;
     let mut pending = PendingBatch {
         session,
@@ -609,20 +609,6 @@ impl Drop for PendingBatch<'_> {
                 .send(legato_proto::Control::FileCancel { batch: self.batch });
         }
     }
-}
-
-fn rand_batch() -> u64 {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
-    NEXT.get_or_init(|| {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
-        AtomicU64::new((nanos ^ ((std::process::id() as u64) << 32)).max(1))
-    })
-    .fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -694,9 +680,9 @@ mod tests {
     }
 
     #[test]
-    fn rand_batch_is_strictly_unique_across_back_to_back_calls() {
-        let ids: HashSet<u64> = (0..1024).map(|_| rand_batch()).collect();
-        assert_eq!(ids.len(), 1024);
+    fn transfer_ids_increase_across_back_to_back_calls() {
+        let ids: Vec<_> = (0..1024).map(|_| Session::next_transfer_id()).collect();
+        assert!(ids.windows(2).all(|w| w[1] > w[0]));
     }
 
     #[test]

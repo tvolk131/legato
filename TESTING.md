@@ -49,7 +49,7 @@ held input, key mapping, repeat timing, control policies, and Caps Lock. Protoco
 messages round-trip through postcard; proptest feeds arbitrary bytes to decoders.
 Leaving or disconnecting releases remote keys/buttons and drops their routes;
 later physical releases are swallowed rather than sent to a newly active target.
-`Enter` carries position/sequence only; Caps Lock has separate synchronization.
+`Enter` carries a visit ID, sequence and position. Caps Lock has separate synchronization.
 
 Loopback tests use real iroh endpoints for pairing acceptance/listening gates,
 rejection of unpaired sessions, input, clipboard/file/video transport, updated
@@ -57,11 +57,12 @@ screens, cursor shapes, and failed persistence. They do not run a previous-relea
 matrix or an injectable loss/reorder transport. Pairing has one-at-a-time gating
 and timeouts, not an attempt-rate limiter.
 
-Protocol 14 tests include a frozen protocol 13 greeting, feature ranges, bounded
-control frames and a loopback peer offering only input, layout and an unknown
-extension. The peer can exchange input but cannot use file, clipboard or video
-streams. Run `cargo test --locked -p legato-proto -p legato-net`. For a manual
-upgrade check, connect a paired alpha.35 device to a protocol 14 build, verify
+Protocol 15 tests include a frozen protocol 13 greeting, input v2 negotiation,
+rejection of input v1, bounded control frames and a loopback peer offering
+only input, layout and an unknown extension. The peer can exchange input but
+cannot use file, clipboard or video streams.
+Run `cargo test --locked -p legato-proto -p legato-net`. For a manual
+upgrade check, connect a paired alpha.35 device to a protocol 15 build, verify
 the version mismatch, then upgrade the other device and reconnect without
 pairing again.
 
@@ -71,12 +72,34 @@ Settings regressions exercise actual app actions and the config subscription: an
 
 Input-routing regressions use the injection thread's peer selector with the real core receiver, without injecting OS events. They cover delayed motion from the previous controller after a handover (including a higher sequence number), held-key/button release, unrelated peer disconnects, local takeover, leave, duplicate packets, and sequence wraparound. Peer pointer reports retain their separate capture/controller path.
 
+Run `cargo test --locked -p legato-core --test input_replay` for the headless
+receiver traces. Synthetic delivery times cover datagrams that arrive on the
+wrong side of either button edge, a stalled control stream, lost drag motion,
+scroll targets, overlapping sequence numbers across visits and wraparound.
+On the Mac and PC, stop after a fast move and click without moving, then drag
+and release before moving away. Check both directions and across the viewer
+edge. Watch for unintended drags, missed releases and jumps after re-entry.
 
 Worker regressions simulate blocked reservation on a single-thread runtime and
 slow display startup across stop and same-peer reopen. A loopback transfer checks
 cancellation before reservation and publication after a successful save. On the
 real machines, drag or hold a key across display startup/resize and a large
 folder transfer. Check prompt release, pointer continuity and disconnect recovery.
+
+Session lifecycle tests delay handshakes across replacement and sharing restart,
+replay buffered events after reconnect, and exercise controller edits at equal
+timestamps in every delivery order. Clipboard tests stall a blob, supersede it
+with a remote or local copy, and deliver file completions out of order.
+Viewer tests cover delayed stop, resize, keyframe, window and status updates
+after reopening the same peer. These tests use loopback peers, temporary files
+and simulated notifications without writing the native clipboard.
+
+On the real pair, interrupt a large clipboard file copy with text and then a
+local edit. Reconnect during the transfer and confirm the old files never
+replace the newer clipboard. Reopen the same viewer while video is in flight.
+Check the picture, cursor, resize and stop controls. Change controller policy
+on both devices at once, confirm both show the same choice, and switch back
+to follow-input. Repeat while holding a key and check its release.
 
 ### Live physical-display changes
 
