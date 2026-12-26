@@ -2,19 +2,9 @@
 
 use anyhow::{Context, Result, ensure};
 
-use crate::Frame;
+use crate::{Frame, normalize};
 
 pub(super) const RATE: u32 = 48_000;
-
-fn normalize(frames: &mut [Frame]) {
-    for value in frames.as_flattened_mut() {
-        *value = if value.is_finite() {
-            value.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-    }
-}
 
 /// # Safety
 /// For non-silent packets, a non-null source must point to at least

@@ -5,9 +5,31 @@
 //! for the network or touching the UI. The sample rate is in Hz and the frames
 //! contain normalized left and right samples, one pair per instant.
 
+#[cfg(target_os = "macos")]
+pub mod mac;
+#[cfg(windows)]
+pub mod win;
+
+// Exercise WASAPI packet conversion on other hosts without Windows bindings.
+#[cfg(all(test, not(windows)))]
+#[path = "win/pcm.rs"]
+mod windows_pcm;
+
 use anyhow::Result;
 
 pub type Frame = [f32; 2];
+
+// A bad sample from a device or mixer must not propagate to other streams.
+#[cfg(any(windows, target_os = "macos", test))]
+fn normalize(frames: &mut [Frame]) {
+    for value in frames.as_flattened_mut() {
+        *value = if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+}
 
 /// A local playback endpoint. Only the machine that enumerated it interprets
 /// the ID. A disappeared endpoint must not silently fall back to a speaker.
@@ -53,6 +75,3 @@ pub trait AudioBackend {
         render: impl FnMut(&mut [Frame], u32) + Send + 'static,
     ) -> Result<Self::Playback>;
 }
-
-#[cfg(windows)]
-pub mod win;

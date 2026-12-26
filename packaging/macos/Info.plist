@@ -23,6 +23,8 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Legato shares audio from other apps with your paired computer when you turn on audio sharing.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Legato finds your other devices on this network and connects to them.</string>
     <key>NSBonjourServices</key>
