@@ -15,7 +15,7 @@ impl Control {
             | Self::Leave
             | Self::Key { .. }
             | Self::Button { .. }
-            | Self::Scroll(_)
+            | Self::Scroll { .. }
             | Self::Yield
             | Self::CapsLock { .. }
             | Self::ControlMode(_) => INPUT,
@@ -35,19 +35,28 @@ impl Control {
     /// Encode a complete frame, including its length, in a single buffer.
     pub fn encode(&self, features: Negotiated) -> Result<Vec<u8>, DecodeError> {
         let feature = self.feature();
-        if features.version(feature) != Some(1) {
-            return Err(DecodeError::Control("unsupported outbound feature version"));
-        }
-        let header = Header {
-            feature,
-            version: 1,
-        };
+        // Negotiation selects from the exact versions in SUPPORTED.
+        let version = features
+            .version(feature)
+            .ok_or(DecodeError::Control("unsupported outbound feature version"))?;
+        let header = Header { feature, version };
         match self {
-            Self::Enter { seq, pos } => header.frame(1, (seq, pos)),
+            Self::Enter { visit, seq, pos } => header.frame(1, (visit, seq, pos)),
             Self::Leave => header.frame(2, ()),
             Self::Key { usage, down } => header.frame(3, (usage, down)),
-            Self::Button { button, down, pos } => header.frame(4, (button, down, pos)),
-            Self::Scroll(scroll) => header.frame(5, scroll),
+            Self::Button {
+                visit,
+                seq,
+                button,
+                down,
+                pos,
+            } => header.frame(4, (visit, seq, button, down, pos)),
+            Self::Scroll {
+                visit,
+                seq,
+                pos,
+                scroll,
+            } => header.frame(5, (visit, seq, pos, scroll)),
             Self::Yield => header.frame(6, ()),
             Self::CapsLock { on, clock } => header.frame(7, (on, clock)),
             Self::ControlMode(mode) => header.frame(8, mode),
@@ -87,13 +96,13 @@ impl Control {
         let Some(agreed) = features.version(feature) else {
             return Ok(None);
         };
-        if version != agreed || version != 1 {
+        if version != agreed {
             return Err(DecodeError::Control("unexpected feature version"));
         }
         let msg = match (feature, kind) {
             (INPUT, 1) => {
-                let (seq, pos) = fields(body)?;
-                Self::Enter { seq, pos }
+                let (visit, seq, pos) = fields(body)?;
+                Self::Enter { visit, seq, pos }
             }
             (INPUT, 2) => {
                 fields::<()>(body)?;
@@ -104,10 +113,24 @@ impl Control {
                 Self::Key { usage, down }
             }
             (INPUT, 4) => {
-                let (button, down, pos) = fields(body)?;
-                Self::Button { button, down, pos }
+                let (visit, seq, button, down, pos) = fields(body)?;
+                Self::Button {
+                    visit,
+                    seq,
+                    button,
+                    down,
+                    pos,
+                }
             }
-            (INPUT, 5) => Self::Scroll(fields(body)?),
+            (INPUT, 5) => {
+                let (visit, seq, pos, scroll) = fields(body)?;
+                Self::Scroll {
+                    visit,
+                    seq,
+                    pos,
+                    scroll,
+                }
+            }
             (INPUT, 6) => {
                 fields::<()>(body)?;
                 Self::Yield

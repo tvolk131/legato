@@ -1,4 +1,4 @@
-//! Protocol 14 feature negotiation. IDs are permanent integers so an older
+//! Feature negotiation. IDs are permanent integers so an older
 //! peer can read a newer offer without decoding an unknown Postcard variant.
 
 use serde::{Deserialize, Serialize};
@@ -24,12 +24,16 @@ pub struct VersionRange {
 }
 
 impl VersionRange {
-    const fn v1(feature: Feature) -> Self {
+    const fn exact(feature: Feature, version: u16) -> Self {
         Self {
             feature,
-            min: 1,
-            max: 1,
+            min: version,
+            max: version,
         }
+    }
+
+    const fn v1(feature: Feature) -> Self {
+        Self::exact(feature, 1)
     }
 
     fn common(self, other: Self) -> Option<u16> {
@@ -40,7 +44,7 @@ impl VersionRange {
 
 /// Sent as a Postcard sequence after both greetings have passed the core check.
 pub const SUPPORTED: &[VersionRange] = &[
-    VersionRange::v1(INPUT),
+    VersionRange::exact(INPUT, 2),
     VersionRange::v1(LAYOUT),
     VersionRange::v1(CLIPBOARD),
     VersionRange::v1(FILES),
@@ -165,7 +169,7 @@ mod tests {
             },
         ];
         let n = negotiate(&offers).unwrap();
-        assert_eq!(n.version(INPUT), Some(1));
+        assert_eq!(n.version(INPUT), Some(2));
         assert_eq!(n.version(LAYOUT), Some(1));
         for feature in [Feature(500), DISPLAY, CLIPBOARD, AUDIO] {
             assert!(!n.supports(feature));
@@ -196,6 +200,12 @@ mod tests {
         }
         assert!(matches!(
             negotiate(&SUPPORTED[1..]),
+            Err(DecodeError::RequiredFeature("input"))
+        ));
+        let mut incompatible = SUPPORTED.to_vec();
+        incompatible[0] = VersionRange::v1(INPUT);
+        assert!(matches!(
+            negotiate(&incompatible),
             Err(DecodeError::RequiredFeature("input"))
         ));
         let mut incompatible = SUPPORTED.to_vec();

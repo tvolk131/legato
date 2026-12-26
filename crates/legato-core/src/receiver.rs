@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use legato_proto::{Button, Control, Datagram, Point, Scroll};
 
-use crate::keymap;
+use crate::{keymap, newer};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceiverConfig {
@@ -73,11 +73,29 @@ struct LastClick {
 }
 
 #[derive(Debug)]
+struct Visit {
+    id: u32,
+    /// Sequence of the last reliable position.
+    boundary: u32,
+    /// The boundary, advanced by each accepted datagram.
+    last_seq: u32,
+    /// A datagram can beat its button edge to the receiver. Only the newest
+    /// position is needed, even if the stream stalls across several edges.
+    early: Option<EarlyMotion>,
+}
+
+#[derive(Debug)]
+struct EarlyMotion {
+    after: u32,
+    seq: u32,
+    pos: Point,
+}
+
+#[derive(Debug)]
 pub struct Receiver {
     config: ReceiverConfig,
     /// The cursor is ours to drive: between `Enter` and `Leave`/yield.
-    entered: bool,
-    last_seq: u32,
+    visit: Option<Visit>,
     cursor: Point,
     keys: HashSet<u16>,
     buttons: HashSet<Button>,
@@ -90,8 +108,7 @@ impl Receiver {
     pub fn new(config: ReceiverConfig) -> Self {
         Self {
             config,
-            entered: false,
-            last_seq: 0,
+            visit: None,
             cursor: Point::default(),
             keys: HashSet::new(),
             buttons: HashSet::new(),
@@ -107,28 +124,47 @@ impl Receiver {
 
     /// Whether a remote controller is currently driving this machine.
     pub fn is_controlled(&self) -> bool {
-        self.entered
+        self.visit.is_some()
     }
 
     pub fn control(&mut self, now: Instant, msg: Control, out: &mut Vec<Inject>) {
         match msg {
-            Control::Enter { seq, pos } => {
+            Control::Enter { visit, seq, pos } => {
                 self.release_all(out);
-                self.entered = true;
-                self.last_seq = seq;
+                self.visit = Some(Visit {
+                    id: visit,
+                    boundary: seq,
+                    last_seq: seq,
+                    early: None,
+                });
                 self.cursor = pos;
                 self.last_click = None;
                 out.push(Inject::MoveTo { pos });
             }
-            Control::Leave => {
-                self.release_all(out);
-                self.entered = false;
-            }
+            Control::Leave => self.release_all(out),
             Control::Key { usage, down } => self.key(now, usage, down, out),
-            Control::Button { button, down, pos } => self.button(now, button, down, pos, out),
-            Control::Scroll(scroll) => {
-                if self.entered {
+            Control::Button {
+                visit,
+                seq,
+                button,
+                down,
+                pos,
+            } => {
+                if self.advance(visit, seq) {
+                    self.button(now, button, down, pos, out);
+                    self.apply_early_motion(out);
+                }
+            }
+            Control::Scroll {
+                visit,
+                seq,
+                pos,
+                scroll,
+            } => {
+                if self.advance(visit, seq) {
+                    self.move_to(pos, out);
                     out.push(Inject::Scroll(scroll));
+                    self.apply_early_motion(out);
                 }
             }
             Control::Audio(_)
@@ -148,32 +184,71 @@ impl Receiver {
         }
     }
 
+    fn advance(&mut self, visit: u32, seq: u32) -> bool {
+        let Some(v) = &mut self.visit else {
+            return false;
+        };
+        if v.id != visit {
+            return false;
+        }
+        // The stream is ordered. A datagram must never veto a reliable
+        // release, even after a long gap in motion delivery.
+        if seq != v.boundary {
+            v.boundary = seq;
+            v.last_seq = seq;
+        }
+        true
+    }
+
     pub fn datagram(&mut self, msg: Datagram, out: &mut Vec<Inject>) {
-        match msg {
-            Datagram::Motion { seq, pos } => {
-                // Newer wins (with wrap-around); anything at or before the last one we used,
-                // including motion from before the latest Enter, is stale.
-                let newer = (seq.wrapping_sub(self.last_seq) as i32) > 0;
-                if !self.entered || !newer {
-                    return;
-                }
-                self.last_seq = seq;
-                if pos != self.cursor {
-                    self.cursor = pos;
-                    out.push(Inject::MoveTo { pos });
-                }
-            }
-            // Shared-pointer reports go to the capture/controller path for parking,
-            // handover and viewer alignment; they do not inject input here.
-            Datagram::Pointer { .. } => {}
+        // Shared-pointer reports have a separate capture/controller path.
+        let Datagram::Motion {
+            visit,
+            after,
+            seq,
+            pos,
+        } = msg
+        else {
+            return;
+        };
+        let Some(v) = &mut self.visit else { return };
+        if visit != v.id || !newer(seq, v.last_seq) {
+            return;
+        }
+        if after == v.boundary {
+            v.last_seq = seq;
+            self.move_to(pos, out);
+        } else if newer(after, v.last_seq)
+            && newer(seq, after)
+            && v.early.as_ref().is_none_or(|m| newer(seq, m.seq))
+        {
+            // Don't inject post-release movement as a drag, or preempt a
+            // delayed press with the first movement of a real drag.
+            v.early = Some(EarlyMotion { after, seq, pos });
+        }
+    }
+
+    fn apply_early_motion(&mut self, out: &mut Vec<Inject>) {
+        if let Some(v) = &mut self.visit
+            && let Some(m) = v.early.take_if(|m| !newer(m.after, v.boundary))
+            && m.after == v.boundary
+        {
+            v.last_seq = m.seq;
+            self.move_to(m.pos, out);
+        }
+    }
+
+    fn move_to(&mut self, pos: Point, out: &mut Vec<Inject>) {
+        if self.cursor != pos {
+            self.cursor = pos;
+            out.push(Inject::MoveTo { pos });
         }
     }
 
     /// Physical (not injected) input happened on this machine.
     pub fn local_activity(&mut self, out: &mut Vec<Inject>) {
-        if self.entered {
+        if self.is_controlled() {
             self.release_all(out);
-            self.entered = false;
             out.push(Inject::SendYield);
         }
     }
@@ -181,7 +256,6 @@ impl Receiver {
     /// The connection to the controller dropped.
     pub fn disconnected(&mut self, out: &mut Vec<Inject>) {
         self.release_all(out);
-        self.entered = false;
     }
 
     /// When [`Receiver::tick`] next needs to run, if ever.
@@ -206,7 +280,7 @@ impl Receiver {
 
     fn key(&mut self, now: Instant, usage: u16, down: bool, out: &mut Vec<Inject>) {
         if down {
-            if !self.entered || !self.keys.insert(usage) {
+            if !self.is_controlled() || !self.keys.insert(usage) {
                 return;
             }
             out.push(Inject::Key {
@@ -244,10 +318,16 @@ impl Receiver {
         pos: Point,
         out: &mut Vec<Inject>,
     ) {
+        if self.buttons.contains(&button) == down {
+            return;
+        }
+        if !self.buttons.is_empty() {
+            // The final drag sample may be lost or late. Deliver it while
+            // the old buttons are still held, before changing their state.
+            self.move_to(pos, out);
+        }
         if down {
-            if !self.entered || !self.buttons.insert(button) {
-                return;
-            }
+            self.buttons.insert(button);
             let clicks = match self.last_click {
                 Some(last)
                     if last.button == button
@@ -274,9 +354,7 @@ impl Receiver {
                 clicks,
             });
         } else {
-            if !self.buttons.remove(&button) {
-                return;
-            }
+            self.buttons.remove(&button);
             self.cursor = pos;
             out.push(Inject::Button {
                 button,
@@ -288,6 +366,7 @@ impl Receiver {
     }
 
     fn release_all(&mut self, out: &mut Vec<Inject>) {
+        self.visit = None;
         self.repeat = None;
         let mut keys: Vec<u16> = self.keys.drain().collect();
         keys.sort_unstable();
@@ -345,6 +424,7 @@ mod tests {
         r.control(
             now,
             Control::Enter {
+                visit: 1,
                 seq: 10,
                 pos: Point::new(5.0, 0.5),
             },
@@ -359,8 +439,10 @@ mod tests {
         r
     }
 
-    fn motion(seq: u32, x: f64) -> Datagram {
+    fn motion(after: u32, seq: u32, x: f64) -> Datagram {
         Datagram::Motion {
+            visit: 1,
+            after,
             seq,
             pos: Point::new(x, 1.0),
         }
@@ -378,8 +460,14 @@ mod tests {
         }
     }
 
-    fn button(button: Button, down: bool, pos: Point) -> Control {
-        Control::Button { button, down, pos }
+    fn button(seq: u32, down: bool, pos: Point) -> Control {
+        Control::Button {
+            visit: 1,
+            seq,
+            button: Button::Left,
+            down,
+            pos,
+        }
     }
 
     #[test]
@@ -387,10 +475,10 @@ mod tests {
         let t = Instant::now();
         let mut r = entered(t);
         let mut out = vec![];
-        r.datagram(motion(9, 1.0), &mut out); // from a previous visit
-        r.datagram(motion(12, 2.0), &mut out);
-        r.datagram(motion(11, 3.0), &mut out); // arrived late
-        r.datagram(motion(13, 4.0), &mut out);
+        r.datagram(motion(10, 9, 1.0), &mut out); // before the baseline
+        r.datagram(motion(10, 12, 2.0), &mut out);
+        r.datagram(motion(10, 11, 3.0), &mut out); // arrived late
+        r.datagram(motion(10, 13, 4.0), &mut out);
         assert_eq!(
             out,
             [
@@ -412,13 +500,14 @@ mod tests {
         r.control(
             t,
             Control::Enter {
+                visit: 1,
                 seq: u32::MAX,
                 pos: Point::default(),
             },
             &mut out,
         );
         out.clear();
-        r.datagram(motion(0, 7.0), &mut out);
+        r.datagram(motion(u32::MAX, 0, 7.0), &mut out);
         assert_eq!(
             out,
             [Inject::MoveTo {
@@ -428,13 +517,42 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_release_from_an_old_visit_cannot_end_a_new_drag() {
+        let t = Instant::now();
+        let mut r = entered(t);
+        let mut out = vec![];
+        let start = Point::new(10.0, 0.0);
+        r.control(t, button(11, true, start), &mut out);
+        out.clear();
+        r.control(
+            t,
+            Control::Button {
+                visit: 0,
+                seq: 12,
+                button: Button::Left,
+                down: false,
+                pos: Point::default(),
+            },
+            &mut out,
+        );
+        assert!(out.is_empty());
+        // Even after more than half the serial space in lost datagrams,
+        // the reliable stream authoritatively ends the drag.
+        r.control(t, button(11 + (1 << 31), false, start), &mut out);
+        assert_matches!(&out[..], [Inject::Button { down: false, pos, .. }] if *pos == start);
+        out.clear();
+        r.control(t, Control::Leave, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn nothing_is_injected_before_enter() {
         let t = Instant::now();
         let mut r = Receiver::new(ReceiverConfig::default());
         let mut out = vec![];
-        r.datagram(motion(1, 1.0), &mut out);
+        r.datagram(motion(10, 1, 1.0), &mut out);
         r.control(t, key(A, true), &mut out);
-        r.control(t, button(Button::Left, true, Point::default()), &mut out);
+        r.control(t, button(11, true, Point::default()), &mut out);
         assert!(out.is_empty());
     }
 
@@ -475,11 +593,7 @@ mod tests {
         let mut out = vec![];
         r.control(t, key(SHIFT, true), &mut out);
         r.control(t, key(A, true), &mut out);
-        r.control(
-            t,
-            button(Button::Left, true, Point::new(3.0, 3.0)),
-            &mut out,
-        );
+        r.control(t, button(11, true, Point::new(3.0, 3.0)), &mut out);
         out.clear();
         r.control(t, Control::Leave, &mut out);
         assert_eq!(
@@ -508,10 +622,11 @@ mod tests {
         let mut r = entered(t);
         let mut out = vec![];
         let p = Point::new(100.0, 100.0);
+        let mut seq = 11..;
         for i in 0..3 {
             let at = t + Duration::from_millis(150 * i);
-            r.control(at, button(Button::Left, true, p), &mut out);
-            r.control(at, button(Button::Left, false, p), &mut out);
+            r.control(at, button(seq.next().unwrap(), true, p), &mut out);
+            r.control(at, button(seq.next().unwrap(), false, p), &mut out);
         }
         let clicks: Vec<u8> = out
             .iter()
@@ -525,10 +640,10 @@ mod tests {
         // Too slow, or moved too far: counting restarts.
         out.clear();
         let later = t + Duration::from_secs(5);
-        r.control(later, button(Button::Left, true, p), &mut out);
-        r.control(later, button(Button::Left, false, p), &mut out);
+        r.control(later, button(seq.next().unwrap(), true, p), &mut out);
+        r.control(later, button(seq.next().unwrap(), false, p), &mut out);
         let far = Point::new(200.0, 100.0);
-        r.control(later, button(Button::Left, true, far), &mut out);
+        r.control(later, button(seq.next().unwrap(), true, far), &mut out);
         assert_matches!(out[0], Inject::Button { clicks: 1, .. });
         assert_matches!(out[2], Inject::Button { clicks: 1, .. });
     }
@@ -545,7 +660,7 @@ mod tests {
         out.clear();
         r.local_activity(&mut out);
         assert!(out.is_empty(), "only yield once");
-        r.datagram(motion(99, 1.0), &mut out);
+        r.datagram(motion(10, 99, 1.0), &mut out);
         assert!(out.is_empty(), "motion is ignored after yielding");
     }
 }

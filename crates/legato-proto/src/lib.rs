@@ -19,7 +19,7 @@ mod control;
 pub mod features;
 
 /// Bumped on incompatible wire changes.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 
 /// ALPN for the input-sharing session. Only paired peers may use it.
 pub const SESSION_ALPN: &[u8] = b"legato/1";
@@ -190,41 +190,44 @@ pub enum Control {
     /// Session-local audio signaling, consumed before input dispatch.
     Audio(audio::Signal),
     /// The sender abandoned this file batch; preserve completed files, discard partials.
-    FileCancel {
-        batch: u64,
-    },
+    FileCancel { batch: u64 },
     /// The sender's displays changed.
     Screens(Screens),
     /// Controller → controlled: the shared cursor enters your screen at `pos`.
-    /// Motion datagrams with a `seq` lower than `seq` belong to an earlier visit.
     Enter {
+        /// Fresh on every entry, including resuming after a yield.
+        visit: u32,
+        /// Also supersedes earlier reports of the sender's own pointer.
         seq: u32,
         pos: Point,
     },
     /// Controller → controlled: the cursor left. Release every key and button you pressed.
     Leave,
     /// A key, identified by its USB HID usage on the keyboard page (0x07).
-    Key {
-        usage: u16,
-        down: bool,
-    },
-    /// A mouse button, with the cursor position so clicks land correctly even if the
-    /// latest motion datagram was lost.
+    Key { usage: u16, down: bool },
+    /// Both button edges establish a reliable motion boundary. The position
+    /// includes any preceding motion, even if the datagram was lost.
     Button {
+        visit: u32,
+        seq: u32,
         button: Button,
         down: bool,
         pos: Point,
     },
-    Scroll(Scroll),
+    /// Scroll at the intended target even if the last movement was lost.
+    Scroll {
+        visit: u32,
+        seq: u32,
+        pos: Point,
+        scroll: Scroll,
+    },
     /// Controlled → controller: physical input happened on this machine; give it its
     /// cursor back.
     Yield,
     /// Where the sender has placed the receiver on the shared desk: the receiver's desk
     /// origin in the sender's desk units, or `None` if not placed. The receiver mirrors it
     /// (placing the sender at the negated offset) unless it has its own arrangement.
-    Placement {
-        offset: Option<Point>,
-    },
+    Placement { offset: Option<Point> },
     /// The sender's control-mode setting, shared so every machine agrees. The newer one
     /// (by `updated_at`, seconds since the Unix epoch) wins.
     ControlMode(ControlMode),
@@ -237,25 +240,15 @@ pub enum Control {
     },
     /// Mac → viewer: the display exists at `bounds` (the Mac's native coordinates);
     /// frames follow on a video stream.
-    Extended {
-        generation: u64,
-        bounds: Rect,
-    },
+    Extended { generation: u64, bounds: Rect },
     /// Mac → viewer: the cursor on this display changed, independently of video or
     /// pointer motion. Reliable delivery also handles a stationary pointer.
-    CursorShape {
-        generation: u64,
-        shape: CursorShape,
-    },
+    CursorShape { generation: u64, shape: CursorShape },
     /// Either side: stop showing the extra display. `reason` is shown if it isn't empty.
-    ExtendStop {
-        reason: String,
-    },
+    ExtendStop { reason: String },
     /// Viewer → Mac: send a keyframe on this video track (the viewer started, or lost
     /// its place).
-    Keyframe {
-        track: u8,
-    },
+    Keyframe { track: u8 },
     /// Viewer → Mac: change the extra display's size or frame rate (the viewer's window
     /// was resized, or went full screen).
     ExtendResize(ExtendRequest),
@@ -263,16 +256,10 @@ pub enum Control {
     /// corner in the Mac's native coordinates, so it matches where it's shown. `picture`
     /// is where it's shown: its rect in the viewer's native coordinates, so the pointer
     /// can cross the display's edges onto the viewer's screens beside it.
-    ExtendArrange {
-        origin: Point,
-        picture: Rect,
-    },
+    ExtendArrange { origin: Point, picture: Rect },
     /// The sender's Caps Lock is `on`, as of its change number `clock`: connected
     /// machines share one Caps Lock, and the newest change wins.
-    CapsLock {
-        on: bool,
-        clock: u64,
-    },
+    CapsLock { on: bool, clock: u64 },
 }
 
 /// The extra display a viewer asks for.
@@ -408,11 +395,17 @@ pub enum FilePurpose {
     Drop,
 }
 
-/// Unreliable messages sent as QUIC datagrams.
+/// Input v2 datagrams. Keep the Postcard tags 0 and 1 stable. 0xA1 is reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Datagram {
-    /// Absolute cursor position. Newer `seq` wins; older ones are dropped.
-    Motion { seq: u32, pos: Point },
+    /// Absolute cursor position in this visit, following the reliable Enter,
+    /// Button or Scroll with sequence `after`. Newer `seq` wins within it.
+    Motion {
+        visit: u32,
+        after: u32,
+        seq: u32,
+        pos: Point,
+    },
     /// The sender's own pointer, in its native coordinates, for shared-pointer
     /// parking/resume and handover. Also used by a Mac to place the Windows viewer's
     /// native cursor on its extra display without waiting for video. Newer `seq` wins.
@@ -593,6 +586,7 @@ mod tests {
                 updated_at: 7,
             }),
             Control::Enter {
+                visit: u32::MAX,
                 seq: 7,
                 pos: Point::new(10.5, 20.0),
             },
@@ -602,11 +596,18 @@ mod tests {
                 down: true,
             },
             Control::Button {
+                visit: u32::MAX,
+                seq: 8,
                 button: Button::Right,
                 down: false,
                 pos: Point::new(1.0, 2.0),
             },
-            Control::Scroll(Scroll::Wheel { x: 0.0, y: -120.0 }),
+            Control::Scroll {
+                visit: u32::MAX,
+                seq: 9,
+                pos: Point::new(1.0, 2.0),
+                scroll: Scroll::Wheel { x: 0.0, y: -120.0 },
+            },
             Control::Yield,
             Control::ExtendRequest {
                 generation: 41,
@@ -656,18 +657,18 @@ mod tests {
     }
 
     #[test]
-    fn frozen_v13_greeting_and_v14_control_headers() {
+    fn frozen_v13_greeting_and_v15_control_headers() {
         // Protocol 13 Control::Hello with empty names and no displays, scale 1.
         let bytes = [0, 13, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 240, 63];
         let Greeting::Hello(mut old) = decode_frame(&bytes).unwrap();
         assert_eq!((old.protocol, old.os), (13, Os::Windows));
         old.protocol = PROTOCOL_VERSION;
         let frame = encode_frame(&Greeting::Hello(old));
-        assert_eq!(&frame[4..6], &[0, 14]);
+        assert_eq!(&frame[4..6], &[0, 15]);
         assert_eq!(&frame[6..], &bytes[2..]);
         assert_eq!(
             Control::Leave.encode(agreed()).unwrap(),
-            [6, 0, 0, 0, 1, 0, 1, 0, 2, 0]
+            [6, 0, 0, 0, 1, 0, 2, 0, 2, 0]
         );
         assert_eq!(
             Control::Keyframe { track: 1 }.encode(agreed()).unwrap(),
@@ -689,11 +690,11 @@ mod tests {
             );
         }
         for frame in [
-            &[1, 0, 1, 0, 1][..],   // truncated
-            &[1, 0, 2, 0, 2, 0],    // wrong input version
-            &[1, 0, 1, 0, 99, 0],   // unknown input kind
-            &[1, 0, 1, 0, 2, 0, 1], // trailing data on Leave
-            &[1, 0, 1, 0, 3, 0, 4], // missing key state
+            &[1, 0, 2, 0, 1][..],   // truncated
+            &[1, 0, 1, 0, 2, 0],    // wrong input version
+            &[1, 0, 2, 0, 99, 0],   // unknown input kind
+            &[1, 0, 2, 0, 2, 0, 1], // trailing data on Leave
+            &[1, 0, 2, 0, 3, 0, 4], // missing key state
         ] {
             assert!(Control::decode(frame, n).is_err());
         }
@@ -736,23 +737,28 @@ mod tests {
 
     #[test]
     fn motion_datagram_is_small() {
-        for d in [
-            Datagram::Motion {
-                seq: u32::MAX,
-                pos: Point::new(-3840.25, 2159.75),
-            },
-            Datagram::Pointer {
-                seq: u32::MAX,
-                pos: Point::new(-3840.25, 2159.75),
-            },
+        for (tag, d) in [
+            (
+                0,
+                Datagram::Motion {
+                    visit: u32::MAX,
+                    after: u32::MAX - 1,
+                    seq: u32::MAX,
+                    pos: Point::new(-3840.25, 2159.75),
+                },
+            ),
+            (
+                1,
+                Datagram::Pointer {
+                    seq: u32::MAX,
+                    pos: Point::new(-3840.25, 2159.75),
+                },
+            ),
         ] {
             let mut buf = [0u8; 32];
             let encoded = encode_datagram_into(&d, &mut buf);
-            assert!(
-                encoded.len() <= 24,
-                "datagram is {} bytes (must fit in 32-byte stack buffer)",
-                encoded.len()
-            );
+            assert_eq!(encoded[0], tag);
+            assert_eq!(encoded.len(), if tag == 0 { 32 } else { 22 });
             assert_eq!(decode_datagram(encoded).unwrap(), d);
             assert_eq!(encode_datagram(&d), encoded);
         }

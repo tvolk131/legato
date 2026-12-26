@@ -11,6 +11,7 @@ use legato_proto::{Button, Control, Datagram, Point, Rect, Scroll};
 
 use crate::keymap::KeyRemap;
 use crate::layout::{Layout, MachineId};
+use crate::newer;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControllerConfig {
@@ -280,9 +281,12 @@ pub struct Controller {
     remaps: HashMap<MachineId, KeyRemap>,
     state: State,
     push: Option<Push>,
-    /// Incremented for every `Enter` and every motion datagram, so the receiver can drop
-    /// stale or reordered motion.
+    /// Every Enter starts a new visit, independently of sequence wrap.
+    visit: u32,
+    /// Shared by reliable positions, motion and reports of our own pointer.
     seq: u32,
+    /// Sequence of the most recent reliable position in this visit.
+    boundary: u32,
     keys: HashMap<u16, HeldKey>,
     buttons: HashMap<Button, Route>,
     carrying: Option<Vec<std::path::PathBuf>>,
@@ -317,7 +321,9 @@ impl Controller {
             remaps: HashMap::new(),
             state: State::Local,
             push: None,
+            visit: 0,
             seq: 0,
+            boundary: 0,
             keys: HashMap::new(),
             buttons: HashMap::new(),
             carrying: None,
@@ -505,11 +511,13 @@ impl Controller {
                 self.drop_routes(peer);
                 if self.watcher == Some(peer) {
                     self.watcher = None;
+                    self.report_waiting = None;
                 }
                 self.pointer_seq.remove(&peer);
                 Verdict::Pass
             }
             Event::PeerEntered { peer, seq } => {
+                self.report_waiting = None;
                 if self.watcher == Some(peer) {
                     // It's driving this machine now; it knows where the pointer is.
                     self.watcher = None;
@@ -627,14 +635,7 @@ impl Controller {
         let Some(machine) = self.layout.machine(peer) else {
             return;
         };
-        self.seq = self.seq.wrapping_add(1);
-        out.push(Action::Send {
-            to: peer,
-            msg: Control::Enter {
-                seq: self.seq,
-                pos: machine.to_native(cursor),
-            },
-        });
+        self.send_enter(peer, machine.to_native(cursor), out);
         if let State::Remote { idle, .. } = &mut self.state {
             *idle = false;
         }
@@ -945,20 +946,13 @@ impl Controller {
             (r.x + at.x.clamp(0.0, 1.0) * r.width).min(r.right() - 1.0),
             (r.y + at.y.clamp(0.0, 1.0) * r.height).min(r.bottom() - 1.0),
         );
-        self.seq = self.seq.wrapping_add(1);
         match self.state {
             State::Portal { peer, .. } if peer == portal.peer => {
-                out.push(Action::Datagram {
-                    to: peer,
-                    msg: Datagram::Motion { seq: self.seq, pos },
-                });
+                self.send_native_motion(peer, pos, out);
             }
             _ => {
                 self.push = None;
-                out.push(Action::Send {
-                    to: portal.peer,
-                    msg: Control::Enter { seq: self.seq, pos },
-                });
+                self.send_enter(portal.peer, pos, out);
             }
         }
         self.state = State::Portal {
@@ -996,14 +990,7 @@ impl Controller {
         }
         self.state = State::Portal { peer, pos: native };
         self.push = None;
-        self.seq = self.seq.wrapping_add(1);
-        out.push(Action::Datagram {
-            to: peer,
-            msg: Datagram::Motion {
-                seq: self.seq,
-                pos: native,
-            },
-        });
+        self.send_native_motion(peer, native, out);
         out.push(Action::EnterPortal {
             at: Point::new((native.x - r.x) / r.width, (native.y - r.y) / r.height),
         });
@@ -1178,7 +1165,13 @@ impl Controller {
                 let pos = self.peer_cursor_native(peer).unwrap_or_default();
                 out.push(Action::Send {
                     to: peer,
-                    msg: Control::Button { button, down, pos },
+                    msg: Control::Button {
+                        visit: self.visit,
+                        seq: self.next_boundary(),
+                        button,
+                        down,
+                        pos,
+                    },
                 });
                 Verdict::Swallow
             }
@@ -1207,7 +1200,12 @@ impl Controller {
         };
         out.push(Action::Send {
             to: peer,
-            msg: Control::Scroll(scroll),
+            msg: Control::Scroll {
+                visit: self.visit,
+                seq: self.next_boundary(),
+                pos: self.peer_cursor_native(peer).unwrap_or_default(),
+                scroll,
+            },
         });
         Verdict::Swallow
     }
@@ -1252,15 +1250,11 @@ impl Controller {
         out: &mut Vec<Action>,
     ) {
         let cursor = self.clamp_to_machine(peer, entry);
-        self.seq = self.seq.wrapping_add(1);
         let pos = self
             .layout
             .machine(peer)
             .map_or(Point::default(), |m| m.to_native(cursor));
-        out.push(Action::Send {
-            to: peer,
-            msg: Control::Enter { seq: self.seq, pos },
-        });
+        self.send_enter(peer, pos, out);
         self.state = State::Remote {
             peer,
             cursor,
@@ -1317,17 +1311,44 @@ impl Controller {
         }
     }
 
+    fn next_boundary(&mut self) -> u32 {
+        self.seq = self.seq.wrapping_add(1);
+        self.boundary = self.seq;
+        self.seq
+    }
+
+    fn send_enter(&mut self, peer: MachineId, pos: Point, out: &mut Vec<Action>) {
+        // Never give a throttled pre-visit position a fresh sequence after
+        // a quick return: it would supersede the report of the return warp.
+        self.report_waiting = None;
+        self.visit = self.visit.wrapping_add(1);
+        out.push(Action::Send {
+            to: peer,
+            msg: Control::Enter {
+                visit: self.visit,
+                seq: self.next_boundary(),
+                pos,
+            },
+        });
+    }
+
     fn send_motion(&mut self, peer: MachineId, cursor: Point, out: &mut Vec<Action>) {
         if let Some(m) = self.layout.machine(peer) {
-            self.seq = self.seq.wrapping_add(1);
-            out.push(Action::Datagram {
-                to: peer,
-                msg: Datagram::Motion {
-                    seq: self.seq,
-                    pos: m.to_native(cursor),
-                },
-            });
+            self.send_native_motion(peer, m.to_native(cursor), out);
         }
+    }
+
+    fn send_native_motion(&mut self, peer: MachineId, pos: Point, out: &mut Vec<Action>) {
+        self.seq = self.seq.wrapping_add(1);
+        out.push(Action::Datagram {
+            to: peer,
+            msg: Datagram::Motion {
+                visit: self.visit,
+                after: self.boundary,
+                seq: self.seq,
+                pos,
+            },
+        });
     }
 
     fn peer_cursor_native(&self, peer: MachineId) -> Option<Point> {
@@ -1404,11 +1425,6 @@ fn edge_point_native(display: Rect, pos: Point, dir: Dir) -> Point {
         Dir::Up => Point::new(pos.x, display.top()),
         Dir::Down => Point::new(pos.x, display.bottom()),
     }
-}
-
-/// Whether `seq` comes after `last`, allowing for wrapping.
-fn newer(seq: u32, last: u32) -> bool {
-    (seq.wrapping_sub(last) as i32) > 0
 }
 
 fn dominant_dir(v: Point) -> Dir {

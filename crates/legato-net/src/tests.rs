@@ -268,7 +268,7 @@ async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_stream
         });
         write_frame(&mut send, &offer).await.unwrap();
         let session = next_connected(&mut events).await;
-        assert!(session.features.supports(INPUT));
+        assert_eq!(session.features.version(INPUT), Some(2));
         assert!(!session.features.supports(DISPLAY));
         assert!(!session.send(Control::Keyframe { track: 0 }));
         assert!(session.open_video(0).await.is_err());
@@ -325,7 +325,7 @@ async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_stream
         );
 
         // An unknown kind for negotiated input cannot be skipped safely.
-        send.write_all(&[6, 0, 0, 0, 1, 0, 1, 0, 99, 0])
+        send.write_all(&[6, 0, 0, 0, 1, 0, 2, 0, 99, 0])
             .await
             .unwrap();
         assert_matches!(events.recv().await, Some(SessionEvent::Disconnected { .. }));
@@ -345,6 +345,7 @@ async fn paired_peers_connect_and_exchange_input() {
     // Reliable control messages arrive in order.
     let msgs = [
         Control::Enter {
+            visit: 42,
             seq: 1,
             pos: Point::new(864.0, 0.5),
         },
@@ -377,6 +378,8 @@ async fn paired_peers_connect_and_exchange_input() {
 
     // Datagrams: loopback doesn't lose them, but they may still be reordered.
     let motion = Datagram::Motion {
+        visit: 42,
+        after: 1,
         seq: 2,
         pos: Point::new(10.0, 20.0),
     };
