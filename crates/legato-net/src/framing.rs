@@ -1,4 +1,4 @@
-//! Length-prefixed postcard frames over QUIC streams.
+//! Length-prefixed frames over QUIC streams.
 
 use anyhow::{Context, Result};
 use iroh::endpoint::{RecvStream, SendStream};
@@ -12,7 +12,7 @@ pub async fn write_frame<T: Serialize>(send: &mut SendStream, msg: &T) -> Result
 }
 
 /// Reads one frame. Returns `None` if the peer finished the stream cleanly between frames.
-pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<Option<T>> {
+pub async fn read_payload(recv: &mut RecvStream) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     let mut filled = 0;
     while filled < len.len() {
@@ -31,10 +31,13 @@ pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<Op
     recv.read_exact(&mut payload)
         .await
         .context("stream ended mid-frame")?;
-    Ok(Some(legato_proto::decode_frame(&payload)?))
+    Ok(Some(payload))
 }
 
 /// Reads one frame, treating the end of the stream as an error.
 pub async fn expect_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
-    read_frame(recv).await?.context("peer closed the stream")
+    let payload = read_payload(recv)
+        .await?
+        .context("peer closed the stream")?;
+    Ok(legato_proto::decode_frame(&payload)?)
 }

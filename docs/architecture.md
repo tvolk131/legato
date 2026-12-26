@@ -103,14 +103,33 @@ attempt-rate limiter. Paired devices reconnect
 by endpoint identity using mDNS, DNS/pkarr, and iroh relays, with direct-path
 upgrades where possible. Traffic is end-to-end encrypted.
 
-The session ALPN is `legato/1`; pairing uses `legato/pair/1`. Incompatible changes
-bump `PROTOCOL_VERSION` (currently 13), and the handshake rejects mismatches. The
-ALPN suffix does not change with each protocol bump. Use the same application
-build on both machines for hardware validation.
+The session ALPN is `legato/1` and pairing uses `legato/pair/1`. The core wire
+version is 14. Both peers must upgrade together from protocol 13. The first
+message keeps protocol 13's greeting layout so either side can report a
+mismatch before exchanging feature offers. Use the same application build on
+both machines for hardware validation.
+
+Each peer sends a length-prefixed Postcard sequence of at most 32 distinct
+`(feature, min, max)` triples after the greeting. All three fields are nonzero
+`u16` values. Each side selects the highest shared version per feature for this
+connection. Input (1) and layout (2) are required. Clipboard (3), files (4)
+and display (5) can be omitted independently. Clipboard files require both
+clipboard and files. Audio (6) is reserved and is not advertised. A negotiated
+feature describes protocol support. Local sharing settings still apply.
+
+Each subsequent control frame has a little-endian `u32` length, then three
+little-endian `u16` fields for feature, selected version and message kind,
+followed by the Postcard fields for that message. The 64 KiB limit includes
+the six header bytes after the length. The receiver skips unnegotiated
+features without decoding the body. A wrong version, unknown kind or invalid
+payload in a negotiated feature ends the session. Keep IDs stable in
+`legato-proto/src/control.rs` and add a new feature version for schema changes.
+Datagrams and bulk streams use the negotiated versions of their respective
+features. Pairing and file acknowledgments retain their existing framing.
 
 | Transport | Contents |
 | --- | --- |
-| One reliable bidirectional control stream | Hello, input except motion, placement/screens, control policy, Caps Lock, extra-display lifecycle and cursor shapes |
+| One reliable bidirectional control stream | Hello, feature offers, input except motion, placement/screens, control policy, Caps Lock, extra-display lifecycle and cursor shapes |
 | Unreliable datagrams | Absolute `Motion` and shared-pointer `Pointer` reports with sequence numbers |
 | Unidirectional streams | Clipboard text/PNG blobs and one ordered H.264 stream per video track |
 | Bidirectional streams per file/directory | Header, file bytes if present, and acknowledgment after writing/flushing or creating a directory |

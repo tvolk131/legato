@@ -204,7 +204,7 @@ Rules for correctness:
 
 ### 6.2 Protocol layout (one connection per peer pair)
 
-Current implementation (protocol 13; see `legato-proto` and `legato-net`):
+Protocol 13 as shipped in alpha.35. See [the architecture](docs/architecture.md#connections-and-protocol) for current framing and negotiation.
 
 | Channel | Carries | Behavior |
 | --- | --- | --- |

@@ -15,8 +15,9 @@ use iroh::endpoint::{
 };
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
+use legato_proto::features::{self, Negotiated};
 use legato_proto::{
-    Control, Datagram, Hello, PROTOCOL_VERSION, SESSION_ALPN, Screens, VideoFrameHeader,
+    Control, Datagram, Greeting, Hello, PROTOCOL_VERSION, SESSION_ALPN, Screens, VideoFrameHeader,
 };
 use n0_future::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,7 +25,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 
 use crate::Shared;
-use crate::framing::{expect_frame, read_frame, write_frame};
+use crate::framing::{expect_frame, read_payload, write_frame};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -273,6 +274,8 @@ pub struct Session {
     pub peer: EndpointId,
     /// The peer's `Hello`.
     pub remote: Hello,
+    /// Features supported by both endpoints for the lifetime of this connection.
+    pub features: Negotiated,
     pub(crate) conn: Connection,
     control: mpsc::UnboundedSender<Control>,
     datagram_failed: AtomicBool,
@@ -280,9 +283,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Queues a reliable control message. Returns false if the session has ended.
+    /// Returns false if this feature is unavailable or the session has ended.
     pub fn send(&self, msg: Control) -> bool {
-        self.control.send(msg).is_ok()
+        self.features.supports(msg.feature()) && self.control.send(msg).is_ok()
     }
 
     /// Sends an unreliable datagram. Returns false if it couldn't be sent.
@@ -322,7 +325,10 @@ impl Session {
     /// same tag is still in flight when a newer one is queued, the older stream is
     /// reset and replaced so a slow transfer cannot overwrite a newer clipboard copy.
     pub fn send_blob(&self, tag: u8, data: impl Into<Bytes>) {
-        if self.conn.close_reason().is_some() {
+        if tag != legato_proto::blob::CLIPBOARD
+            || !self.features.supports(features::CLIPBOARD)
+            || self.conn.close_reason().is_some()
+        {
             return;
         }
         let slot = {
@@ -346,6 +352,9 @@ impl Session {
         header: legato_proto::FileHeader,
         data: &mut (impl tokio::io::AsyncRead + Unpin),
     ) -> Result<()> {
+        if !self.features.allows_file(header.purpose) {
+            bail!("file sharing is unavailable for this peer");
+        }
         let (mut send, mut reply) = self.conn.open_bi().await?;
         send.set_priority(BULK_PRIORITY)?;
         let size = header.size.unwrap_or(0);
@@ -386,6 +395,9 @@ impl Session {
 
     /// Opens a stream to the peer for one [`legato_proto::video_track`].
     pub async fn open_video(&self, track: u8) -> Result<VideoSender> {
+        if !self.features.supports(features::DISPLAY) {
+            bail!("display sharing is unavailable for this peer");
+        }
         let mut send = self.conn.open_uni().await?;
         send.set_priority(if track == legato_proto::video_track::MOVING {
             MOVING_VIDEO_PRIORITY
@@ -775,12 +787,11 @@ pub(crate) async fn dial(
     let handshake = async {
         let (mut send, mut recv) = conn.open_bi().await?;
         let hello = our_hello(shared)?;
-        write_frame(&mut send, &Control::Hello(hello.clone())).await?;
-        let remote = read_hello(&mut recv).await?;
-        Ok::<_, anyhow::Error>((send, recv, remote, hello.screens))
+        let (remote, features) = handshake(&mut send, &mut recv, &hello).await?;
+        Ok::<_, anyhow::Error>((send, recv, remote, features, hello.screens))
     }
     .await;
-    let (send, recv, remote, screens) = match handshake {
+    let (send, recv, remote, features, screens) = match handshake {
         Ok(ok) => ok,
         Err(e) => {
             if let Some(mismatch) = e.downcast_ref::<ProtocolMismatchError>() {
@@ -796,7 +807,7 @@ pub(crate) async fn dial(
             return Err(e);
         }
     };
-    run(shared, conn, send, recv, remote, screens).await
+    run(shared, conn, send, recv, remote, features, screens).await
 }
 
 fn our_hello(shared: &Shared) -> Result<Hello> {
@@ -809,13 +820,16 @@ fn our_hello(shared: &Shared) -> Result<Hello> {
         .context("sessions are not running")
 }
 
-async fn read_hello(recv: &mut RecvStream) -> Result<Hello> {
-    let msg = timeout(HELLO_TIMEOUT, expect_frame::<Control>(recv))
+async fn handshake(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    ours: &Hello,
+) -> Result<(Hello, Negotiated)> {
+    // Both sides write first so even a protocol 13 peer can show both versions.
+    write_frame(send, &Greeting::Hello(ours.clone())).await?;
+    let Greeting::Hello(hello) = timeout(HELLO_TIMEOUT, expect_frame::<Greeting>(recv))
         .await
         .context("timed out waiting for hello")??;
-    let Control::Hello(hello) = msg else {
-        bail!("expected hello, got {msg:?}");
-    };
     if hello.protocol != PROTOCOL_VERSION {
         return Err(ProtocolMismatchError(PeerIssue::ProtocolMismatch {
             peer_protocol: hello.protocol,
@@ -824,7 +838,12 @@ async fn read_hello(recv: &mut RecvStream) -> Result<Hello> {
         })
         .into());
     }
-    Ok(hello)
+    write_frame(send, &features::SUPPORTED).await?;
+    let offer = timeout(HELLO_TIMEOUT, read_payload(recv))
+        .await
+        .context("timed out waiting for feature offer")??
+        .context("peer closed before feature negotiation")?;
+    Ok((hello, Negotiated::negotiate(&offer)?))
 }
 
 /// Runs a session until the connection ends.
@@ -834,6 +853,7 @@ async fn run(
     mut send: SendStream,
     mut recv: RecvStream,
     remote: Hello,
+    features: Negotiated,
     announced: Screens,
 ) -> Result<()> {
     let peer = conn.remote_id();
@@ -841,6 +861,7 @@ async fn run(
     let session = Arc::new(Session {
         peer,
         remote,
+        features,
         conn: conn.clone(),
         control,
         datagram_failed: AtomicBool::new(false),
@@ -902,8 +923,10 @@ async fn run(
     tasks.spawn({
         let events = events.clone();
         async move {
-            while let Some(msg) = read_frame::<Control>(&mut recv).await? {
-                let _ = events.send(SessionEvent::Control { peer, msg });
+            while let Some(frame) = read_payload(&mut recv).await? {
+                if let Some(msg) = Control::decode(&frame, features)? {
+                    let _ = events.send(SessionEvent::Control { peer, msg });
+                }
             }
             Ok(())
         }
@@ -925,7 +948,7 @@ async fn run(
     });
     tasks.spawn(async move {
         while let Some(msg) = outgoing.recv().await {
-            write_frame(&mut send, &msg).await?;
+            send.write_all(&msg.encode(features)?).await?;
         }
         Ok(())
     });
@@ -939,7 +962,7 @@ async fn run(
                 let events = events.clone();
                 let limit = blob_limit.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = receive_blob(peer, recv, &events, limit).await {
+                    if let Err(e) = receive_blob(peer, recv, &events, limit, features).await {
                         tracing::debug!("receiving blob failed: {e:#}");
                     }
                 });
@@ -960,8 +983,13 @@ async fn run(
                 let (reply, mut recv) = conn.accept_bi().await?;
                 let events = events.clone();
                 tokio::spawn(async move {
-                    match timeout(HELLO_TIMEOUT, expect_frame(&mut recv)).await {
-                        Ok(Ok(header)) => {
+                    match timeout(
+                        HELLO_TIMEOUT,
+                        expect_frame::<legato_proto::FileHeader>(&mut recv),
+                    )
+                    .await
+                    {
+                        Ok(Ok(header)) if features.allows_file(header.purpose) => {
                             let file = IncomingFile {
                                 header,
                                 recv: Some(recv),
@@ -970,6 +998,7 @@ async fn run(
                             };
                             let _ = events.send(SessionEvent::File { peer, file });
                         }
+                        Ok(Ok(_)) => tracing::debug!("ignoring unnegotiated file transfer"),
                         error => {
                             drop(permit);
                             tracing::debug!(?error, "receiving file header failed");
@@ -1028,12 +1057,16 @@ async fn receive_blob(
     mut recv: RecvStream,
     events: &mpsc::UnboundedSender<SessionEvent>,
     limit: Arc<Semaphore>,
+    features: Negotiated,
 ) -> Result<()> {
     let mut tag = [0u8; 1];
     timeout(HELLO_TIMEOUT, recv.read_exact(&mut tag))
         .await
         .context("timed out reading blob tag")??;
     if tag[0] == legato_proto::blob::VIDEO {
+        if !features.supports(features::DISPLAY) {
+            bail!("unnegotiated video stream");
+        }
         let mut track = [0u8; 1];
         timeout(HELLO_TIMEOUT, recv.read_exact(&mut track))
             .await
@@ -1044,6 +1077,9 @@ async fn receive_blob(
         };
         let _ = events.send(SessionEvent::Video { peer, video });
         return Ok(());
+    }
+    if tag[0] != legato_proto::blob::CLIPBOARD || !features.supports(features::CLIPBOARD) {
+        bail!("unsupported blob tag {}", tag[0]);
     }
     let _permit = timeout(BLOB_TIMEOUT, limit.acquire_owned())
         .await
@@ -1088,11 +1124,8 @@ impl ProtocolHandler for Handler {
         };
         let handshake = async {
             let (mut send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await??;
-            // Send our Hello before checking the peer's so both sides can report a
-            // protocol mismatch with the other's app version.
-            write_frame(&mut send, &Control::Hello(hello.clone())).await?;
-            match read_hello(&mut recv).await {
-                Ok(remote) => Ok((send, recv, remote)),
+            match handshake(&mut send, &mut recv, &hello).await {
+                Ok((remote, features)) => Ok((send, recv, remote, features)),
                 Err(e) => {
                     if let Some(mismatch) = e.downcast_ref::<ProtocolMismatchError>() {
                         report_issue(shared, peer, mismatch.0.clone());
@@ -1105,8 +1138,17 @@ impl ProtocolHandler for Handler {
         }
         .await;
         let result = match handshake {
-            Ok((send, recv, remote)) => {
-                run(shared, conn.clone(), send, recv, remote, hello.screens).await
+            Ok((send, recv, remote, features)) => {
+                run(
+                    shared,
+                    conn.clone(),
+                    send,
+                    recv,
+                    remote,
+                    features,
+                    hello.screens,
+                )
+                .await
             }
             Err(e) => Err(e),
         };

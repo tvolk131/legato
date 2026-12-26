@@ -1,0 +1,181 @@
+//! Control frames following the two handshake frames.
+//! u32 byte length | u16 feature | u16 version | u16 kind | Postcard fields.
+//! All header integers are little endian. Kinds are local to a feature version.
+
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::features::{DISPLAY, FILES, Feature, INPUT, LAYOUT, Negotiated};
+use crate::{Control, DecodeError, MAX_FRAME_LEN};
+
+impl Control {
+    pub fn feature(&self) -> Feature {
+        match self {
+            Self::Enter { .. }
+            | Self::Leave
+            | Self::Key { .. }
+            | Self::Button { .. }
+            | Self::Scroll(_)
+            | Self::Yield
+            | Self::CapsLock { .. }
+            | Self::ControlMode(_) => INPUT,
+            Self::Screens(_) | Self::Placement { .. } => LAYOUT,
+            Self::FileCancel { .. } => FILES,
+            Self::ExtendRequest { .. }
+            | Self::Extended { .. }
+            | Self::CursorShape { .. }
+            | Self::ExtendStop { .. }
+            | Self::Keyframe { .. }
+            | Self::ExtendResize(_)
+            | Self::ExtendArrange { .. } => DISPLAY,
+        }
+    }
+
+    /// Encode a complete frame, including its length, in a single buffer.
+    pub fn encode(&self, features: Negotiated) -> Result<Vec<u8>, DecodeError> {
+        let feature = self.feature();
+        if features.version(feature) != Some(1) {
+            return Err(DecodeError::Control("unsupported outbound feature version"));
+        }
+        let header = Header {
+            feature,
+            version: 1,
+        };
+        match self {
+            Self::Enter { seq, pos } => header.frame(1, (seq, pos)),
+            Self::Leave => header.frame(2, ()),
+            Self::Key { usage, down } => header.frame(3, (usage, down)),
+            Self::Button { button, down, pos } => header.frame(4, (button, down, pos)),
+            Self::Scroll(scroll) => header.frame(5, scroll),
+            Self::Yield => header.frame(6, ()),
+            Self::CapsLock { on, clock } => header.frame(7, (on, clock)),
+            Self::ControlMode(mode) => header.frame(8, mode),
+            Self::Screens(screens) => header.frame(1, screens),
+            Self::Placement { offset } => header.frame(2, offset),
+            Self::FileCancel { batch } => header.frame(1, batch),
+            Self::ExtendRequest {
+                request,
+                generation,
+            } => header.frame(1, (request, generation)),
+            Self::Extended { generation, bounds } => header.frame(2, (generation, bounds)),
+            Self::CursorShape { generation, shape } => header.frame(3, (generation, shape)),
+            Self::ExtendStop { reason } => header.frame(4, reason),
+            Self::Keyframe { track } => header.frame(5, track),
+            Self::ExtendResize(request) => header.frame(6, request),
+            Self::ExtendArrange { origin, picture } => header.frame(7, (origin, picture)),
+        }
+    }
+
+    /// Decode a single bounded frame without its length prefix. Unnegotiated
+    /// optional features are skipped before inspecting their payload. A bad
+    /// version or kind in an agreed schema is a protocol error.
+    pub fn decode(frame: &[u8], features: Negotiated) -> Result<Option<Self>, DecodeError> {
+        if frame.len() > MAX_FRAME_LEN {
+            return Err(DecodeError::TooLarge(frame.len()));
+        }
+        let Some((&[a, b, c, d, e, f], body)) = frame.split_first_chunk::<6>() else {
+            return Err(DecodeError::Control("truncated header"));
+        };
+        let feature = Feature(u16::from_le_bytes([a, b]));
+        let version = u16::from_le_bytes([c, d]);
+        let kind = u16::from_le_bytes([e, f]);
+        let Some(agreed) = features.version(feature) else {
+            return Ok(None);
+        };
+        if version != agreed || version != 1 {
+            return Err(DecodeError::Control("unexpected feature version"));
+        }
+        let msg = match (feature, kind) {
+            (INPUT, 1) => {
+                let (seq, pos) = fields(body)?;
+                Self::Enter { seq, pos }
+            }
+            (INPUT, 2) => {
+                fields::<()>(body)?;
+                Self::Leave
+            }
+            (INPUT, 3) => {
+                let (usage, down) = fields(body)?;
+                Self::Key { usage, down }
+            }
+            (INPUT, 4) => {
+                let (button, down, pos) = fields(body)?;
+                Self::Button { button, down, pos }
+            }
+            (INPUT, 5) => Self::Scroll(fields(body)?),
+            (INPUT, 6) => {
+                fields::<()>(body)?;
+                Self::Yield
+            }
+            (INPUT, 7) => {
+                let (on, clock) = fields(body)?;
+                Self::CapsLock { on, clock }
+            }
+            (INPUT, 8) => Self::ControlMode(fields(body)?),
+            (LAYOUT, 1) => Self::Screens(fields(body)?),
+            (LAYOUT, 2) => Self::Placement {
+                offset: fields(body)?,
+            },
+            (FILES, 1) => Self::FileCancel {
+                batch: fields(body)?,
+            },
+            (DISPLAY, 1) => {
+                let (request, generation) = fields(body)?;
+                Self::ExtendRequest {
+                    request,
+                    generation,
+                }
+            }
+            (DISPLAY, 2) => {
+                let (generation, bounds) = fields(body)?;
+                Self::Extended { generation, bounds }
+            }
+            (DISPLAY, 3) => {
+                let (generation, shape) = fields(body)?;
+                Self::CursorShape { generation, shape }
+            }
+            (DISPLAY, 4) => Self::ExtendStop {
+                reason: fields(body)?,
+            },
+            (DISPLAY, 5) => Self::Keyframe {
+                track: fields(body)?,
+            },
+            (DISPLAY, 6) => Self::ExtendResize(fields(body)?),
+            (DISPLAY, 7) => {
+                let (origin, picture) = fields(body)?;
+                Self::ExtendArrange { origin, picture }
+            }
+            _ => return Err(DecodeError::Control("unknown kind for negotiated feature")),
+        };
+        Ok(Some(msg))
+    }
+}
+
+struct Header {
+    feature: Feature,
+    version: u16,
+}
+
+impl Header {
+    fn frame(self, kind: u16, body: impl Serialize) -> Result<Vec<u8>, DecodeError> {
+        let mut frame = Vec::with_capacity(40);
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(&self.feature.0.to_le_bytes());
+        frame.extend_from_slice(&self.version.to_le_bytes());
+        frame.extend_from_slice(&kind.to_le_bytes());
+        let mut frame = postcard::to_extend(&body, frame)?;
+        let len = frame.len() - 4;
+        if len > MAX_FRAME_LEN {
+            return Err(DecodeError::TooLarge(len));
+        }
+        frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        Ok(frame)
+    }
+}
+
+fn fields<T: DeserializeOwned>(body: &[u8]) -> Result<T, DecodeError> {
+    let (value, trailing) = postcard::take_from_bytes(body)?;
+    if !trailing.is_empty() {
+        return Err(DecodeError::Control("trailing payload data"));
+    }
+    Ok(value)
+}

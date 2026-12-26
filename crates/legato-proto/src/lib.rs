@@ -1,8 +1,8 @@
 //! Legato wire protocol.
 //!
 //! A session between two paired machines is a single iroh connection with:
-//! - one bidirectional **control stream** carrying length-prefixed [`Control`] frames
-//!   (reliable, ordered: keys, buttons, scroll, enter/leave, hello),
+//! - one bidirectional **control stream** carrying a [`Greeting`], feature ranges
+//!   and length-prefixed [`Control`] messages (reliable, ordered),
 //! - unreliable **datagrams** carrying [`Datagram`]s (pointer motion, where only the
 //!   newest position matters),
 //! - unidirectional streams for clipboard contents and each video track, and
@@ -14,8 +14,11 @@
 
 use serde::{Deserialize, Serialize};
 
+mod control;
+pub mod features;
+
 /// Bumped on incompatible wire changes.
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 
 /// ALPN for the input-sharing session. Only paired peers may use it.
 pub const SESSION_ALPN: &[u8] = b"legato/1";
@@ -117,7 +120,14 @@ pub struct Screens {
     pub native_per_desk: f64,
 }
 
-/// First frame each side sends on the control stream.
+/// Preserve the original Control::Hello variant index and layout so older peers
+/// can still report a version mismatch before either side reads any extensions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Greeting {
+    Hello(Hello),
+}
+
+/// First message each side sends on the control stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u16,
@@ -172,10 +182,10 @@ pub enum Scroll {
     Pixels { x: f64, y: f64 },
 }
 
-/// Reliable, ordered messages on the control stream.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Reliable, ordered messages after negotiation. Variant order has no wire
+/// meaning. The codec in `control` assigns IDs within each feature.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Control {
-    Hello(Hello),
     /// The sender abandoned this file batch; preserve completed files, discard partials.
     FileCancel {
         batch: u64,
@@ -443,6 +453,10 @@ pub enum DecodeError {
     TooLarge(usize),
     #[error("malformed message: {0}")]
     Malformed(#[from] postcard::Error),
+    #[error("invalid feature negotiation: {0}")]
+    Negotiation(&'static str),
+    #[error("invalid control frame: {0}")]
+    Control(&'static str),
 }
 
 /// Encodes a stream frame: a little-endian `u32` length followed by the postcard payload.
@@ -487,6 +501,10 @@ pub fn decode_datagram(bytes: &[u8]) -> Result<Datagram, DecodeError> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn agreed() -> features::Negotiated {
+        features::Negotiated::negotiate(&postcard::to_stdvec(features::SUPPORTED).unwrap()).unwrap()
+    }
 
     fn hello() -> Hello {
         Hello {
@@ -552,9 +570,9 @@ mod tests {
         ] {
             for generation in [0, 1, u64::MAX] {
                 let msg = Control::CursorShape { generation, shape };
-                let bytes = encode_frame(&msg);
-                assert_eq!(decode_frame::<Control>(&bytes[4..]).unwrap(), msg);
-                assert!(bytes.len() < 20, "cursor updates contain no image payload");
+                let bytes = msg.encode(agreed()).unwrap();
+                assert_eq!(Control::decode(&bytes[4..], agreed()).unwrap(), Some(msg));
+                assert!(bytes.len() <= 21, "cursor updates contain no image payload");
             }
         }
     }
@@ -562,7 +580,13 @@ mod tests {
     #[test]
     fn control_round_trips() {
         let msgs = [
-            Control::Hello(hello()),
+            Control::FileCancel { batch: 42 },
+            Control::Screens(hello().screens),
+            Control::Placement { offset: None },
+            Control::ControlMode(ControlMode {
+                controller: Some("pc".into()),
+                updated_at: 7,
+            }),
             Control::Enter {
                 seq: 7,
                 pos: Point::new(10.5, 20.0),
@@ -619,11 +643,63 @@ mod tests {
             Control::CapsLock { on: true, clock: 7 },
         ];
         for msg in msgs {
-            let frame = encode_frame(&msg);
+            let frame = msg.encode(agreed()).unwrap();
             let len = u32::from_le_bytes(frame[..4].try_into().unwrap());
             assert_eq!(check_frame_len(len).unwrap(), frame.len() - 4);
-            assert_eq!(decode_frame::<Control>(&frame[4..]).unwrap(), msg);
+            assert_eq!(Control::decode(&frame[4..], agreed()).unwrap(), Some(msg));
         }
+    }
+
+    #[test]
+    fn frozen_v13_greeting_and_v14_control_headers() {
+        // Protocol 13 Control::Hello with empty names and no displays, scale 1.
+        let bytes = [0, 13, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 240, 63];
+        let Greeting::Hello(mut old) = decode_frame(&bytes).unwrap();
+        assert_eq!((old.protocol, old.os), (13, Os::Windows));
+        old.protocol = PROTOCOL_VERSION;
+        let frame = encode_frame(&Greeting::Hello(old));
+        assert_eq!(&frame[4..6], &[0, 14]);
+        assert_eq!(&frame[6..], &bytes[2..]);
+        assert_eq!(
+            Control::Leave.encode(agreed()).unwrap(),
+            [6, 0, 0, 0, 1, 0, 1, 0, 2, 0]
+        );
+        assert_eq!(
+            Control::Keyframe { track: 1 }.encode(agreed()).unwrap(),
+            [7, 0, 0, 0, 5, 0, 1, 0, 5, 0, 1]
+        );
+    }
+
+    #[test]
+    fn skip_unsupported_extensions_and_reject_bad_frames_in_agreed_features() {
+        let n = features::Negotiated::negotiate(
+            &postcard::to_stdvec(&features::SUPPORTED[..2]).unwrap(),
+        )
+        .unwrap();
+        assert!(Control::Keyframe { track: 0 }.encode(n).is_err());
+        for feature in [5, 99] {
+            assert_eq!(
+                Control::decode(&[feature, 0, 1, 0, 5, 0, 255, 255], n).unwrap(),
+                None
+            );
+        }
+        for frame in [
+            &[1, 0, 1, 0, 1][..],   // truncated
+            &[1, 0, 2, 0, 2, 0],    // wrong input version
+            &[1, 0, 1, 0, 99, 0],   // unknown input kind
+            &[1, 0, 1, 0, 2, 0, 1], // trailing data on Leave
+            &[1, 0, 1, 0, 3, 0, 4], // missing key state
+        ] {
+            assert!(Control::decode(frame, n).is_err());
+        }
+        assert!(
+            Control::ExtendStop {
+                reason: "x".repeat(MAX_FRAME_LEN)
+            }
+            .encode(agreed())
+            .is_err()
+        );
+        assert!(Control::decode(&vec![0; MAX_FRAME_LEN + 1], n).is_err());
     }
 
     #[test]
@@ -693,7 +769,9 @@ mod tests {
         // Anything off the network must be rejected cleanly, never panic.
         #[test]
         fn decoders_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
-            let _ = decode_frame::<Control>(&bytes);
+            let _ = Control::decode(&bytes, agreed());
+            let _ = features::Negotiated::negotiate(&bytes);
+            let _ = decode_frame::<Greeting>(&bytes);
             let _ = decode_frame::<Pair>(&bytes);
             let _ = decode_datagram(&bytes);
         }

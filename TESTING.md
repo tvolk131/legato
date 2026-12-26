@@ -57,6 +57,14 @@ screens, cursor shapes, and failed persistence. They do not run a previous-relea
 matrix or an injectable loss/reorder transport. Pairing has one-at-a-time gating
 and timeouts, not an attempt-rate limiter.
 
+Protocol 14 tests include a frozen protocol 13 greeting, feature ranges, bounded
+control frames and a loopback peer offering only input, layout and an unknown
+extension. The peer can exchange input but cannot use file, clipboard or video
+streams. Run `cargo test --locked -p legato-proto -p legato-net`. For a manual
+upgrade check, connect a paired alpha.35 device to a protocol 14 build, verify
+the version mismatch, then upgrade the other device and reconnect without
+pairing again.
+
 File receive regressions use isolated temporary directories and a real loopback transfer. They check that sanitized names and nested folders remain distinct, simultaneous receives never truncate existing files, batch ids are scoped to their sender, and a truncated transfer removes only its own partial file. These run with the normal engine tests.
 
 Settings regressions exercise actual app actions and the config subscription: an incoming controller policy survives unrelated UI edits, queued notifications preserve newer values and drafts, and failed saves keep committed values. Engine tests cover concurrent edits, stale peer policies, failed publication, and readers observing only complete files during atomic replacement.
@@ -200,7 +208,7 @@ do not contribute to the new viewer. Do not equate texture uploads with presents
 
 ### Virtual-display cursor shapes
 
-Protocol 13 carries cursor shapes separately from video and motion. Update both machines
+Since protocol 13, cursor shapes travel separately from video and motion. Update both machines
 for this feature. Normal workspace tests cover reliable delivery with no video/motion,
 viewer generation/peer checks, close/reopen reset, unknown/nil-image fallback, stationary
 UI notifications, letterboxing and leaving/re-entering the picture. A paused-clock test

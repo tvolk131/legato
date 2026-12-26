@@ -180,6 +180,112 @@ async fn cursor_updates_arrive_in_order_without_video_or_motion() {
 }
 
 #[tokio::test]
+async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_streams() {
+    use crate::framing::{expect_frame, read_payload, write_frame};
+    use legato_proto::{FileHeader, FilePurpose, Greeting, features::*};
+
+    let (a, b) = (node("few", Os::Windows).await, node("all", Os::MacOs).await);
+    let (dialer, listener) = if a.id().as_bytes() < b.id().as_bytes() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    pair(dialer, listener, true, true).await;
+    let mut events = listener.start_sessions(hello(listener));
+    timeout(Duration::from_secs(10), async {
+        let conn = dialer
+            .endpoint()
+            .connect(listener.addr(), SESSION_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &Greeting::Hello(hello(dialer)))
+            .await
+            .unwrap();
+        let Greeting::Hello(remote) = expect_frame(&mut recv).await.unwrap();
+        assert_eq!(remote, hello(listener));
+        let advertised: Vec<VersionRange> = expect_frame(&mut recv).await.unwrap();
+        assert_eq!(advertised, SUPPORTED);
+        assert!(!advertised.iter().any(|v| v.feature == AUDIO));
+        assert!(
+            events.try_recv().is_err(),
+            "session published before negotiation"
+        );
+        let mut offer = advertised;
+        offer.retain(|v| matches!(v.feature, INPUT | LAYOUT));
+        offer.push(VersionRange {
+            feature: Feature(77),
+            min: 1,
+            max: 2,
+        });
+        write_frame(&mut send, &offer).await.unwrap();
+        let session = next_connected(&mut events).await;
+        assert!(session.features.supports(INPUT));
+        assert!(!session.features.supports(DISPLAY));
+        assert!(!session.send(Control::Keyframe { track: 0 }));
+        assert!(session.open_video(0).await.is_err());
+        let file = FileHeader {
+            batch: 1,
+            count: 1,
+            index: 0,
+            name: "empty".into(),
+            purpose: FilePurpose::Send,
+            size: Some(0),
+        };
+        assert!(
+            session
+                .send_file(file.clone(), &mut tokio::io::empty())
+                .await
+                .is_err()
+        );
+        // An unexpected optional stream cannot reach the engine even if it
+        // bypasses the sending Session's feature checks.
+        let (mut file_send, mut reply) = conn.open_bi().await.unwrap();
+        write_frame(&mut file_send, &file).await.unwrap();
+        file_send.finish().unwrap();
+        assert!(!matches!(reply.read(&mut [0; 1]).await, Ok(Some(_))));
+        for tag in [legato_proto::blob::VIDEO, legato_proto::blob::CLIPBOARD] {
+            let mut stream = conn.open_uni().await.unwrap();
+            stream
+                .write_all(&[tag, 0, 0, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            stream.finish().unwrap();
+            let _ = stream.stopped().await;
+        }
+        // Unknown feature 77 contains arbitrary bytes. The following input
+        // must remain aligned and valid in both directions.
+        send.write_all(&[8, 0, 0, 0, 77, 0, 1, 0, 1, 0, 0xff, 0xff])
+            .await
+            .unwrap();
+        send.write_all(&Control::Leave.encode(session.features).unwrap())
+            .await
+            .unwrap();
+        assert_matches!(
+            events.recv().await,
+            Some(SessionEvent::Control {
+                msg: Control::Leave,
+                ..
+            })
+        );
+        assert!(session.send(Control::Yield));
+        let frame = read_payload(&mut recv).await.unwrap().unwrap();
+        assert_eq!(
+            Control::decode(&frame, session.features).unwrap(),
+            Some(Control::Yield)
+        );
+
+        // An unknown kind for negotiated input cannot be skipped safely.
+        send.write_all(&[6, 0, 0, 0, 1, 0, 1, 0, 99, 0])
+            .await
+            .unwrap();
+        assert_matches!(events.recv().await, Some(SessionEvent::Disconnected { .. }));
+    })
+    .await
+    .expect("feature negotiation must make progress");
+}
+
+#[tokio::test]
 async fn paired_peers_connect_and_exchange_input() {
     let (a, b) = (node("a", Os::Windows).await, node("b", Os::MacOs).await);
     let [(mut a_events, a_session), (mut b_events, b_session)] = connect(&a, &b).await;
