@@ -462,3 +462,12 @@ changing it. Screenshots use Swift Testing with offscreen AppKit hosting and don
 start the engine; strict pixel baselines compare on the OS that recorded them.
 Its hardware checks with Windows, the login item and signed-upgrade permission
 retention are listed there.
+
+## Audio
+
+The normal suite includes synthetic native callbacks, real Opus and paired
+iroh loopback sessions. The focused command is
+`cargo test --locked -p legato-audio -p legato-engine -p legato-net -p legato-cli audio`.
+Run `cargo test --locked -p legato-audio` for all codec and device adapter tests.
+These tests do not use system audio. See the [two-computer audio checklist](docs/audio.md)
+for opt-in hardware verification, including reversing the route and disconnecting a headset.

@@ -17,6 +17,7 @@ use legato_proto::{Os, Screens};
 use tokio::sync::{broadcast, oneshot, watch};
 
 pub mod arrange;
+pub mod audio;
 mod clipboard;
 pub mod config;
 pub mod extend;
@@ -297,8 +298,20 @@ impl Engine {
 
     /// Starts sharing with all paired peers. Does nothing if already sharing.
     pub fn start_sharing(self: &Arc<Self>) -> Result<()> {
+        self.start_sharing_with_audio(None)
+    }
+
+    /// Start a sharing run with optional, explicit audio consent. A new run
+    /// requires a new selection. Ordinary app starts never open audio devices.
+    pub fn start_sharing_with_audio(self: &Arc<Self>, route: Option<audio::Route>) -> Result<()> {
+        if let Some(route) = &route {
+            route.validate(&self.net)?;
+        }
         let mut sharing = self.sharing.lock().unwrap();
         if sharing.as_ref().is_some_and(|s| !s.task.is_finished()) {
+            if route.is_some() {
+                bail!("stop sharing before changing the audio route");
+            }
             return Ok(());
         }
         if self.net.paired_peers().is_empty() {
@@ -310,7 +323,7 @@ impl Engine {
         let task = tokio::spawn(async move {
             let _run = run.lock_owned().await;
             let _ = engine.status.send(Status::Sharing(true));
-            if let Err(e) = engine.share(stop_rx).await {
+            if let Err(e) = engine.share(stop_rx, route).await {
                 tracing::error!("sharing stopped: {e:#}");
                 let _ = engine.status.send(Status::Error(format!("{e:#}")));
             }
@@ -339,7 +352,11 @@ impl Engine {
         Ok(())
     }
 
-    async fn share(self: &Arc<Self>, stop: oneshot::Receiver<()>) -> Result<()> {
+    async fn share(
+        self: &Arc<Self>,
+        stop: oneshot::Receiver<()>,
+        route: Option<audio::Route>,
+    ) -> Result<()> {
         let screens = self.screens.borrow().clone();
         let hello = legato_proto::Hello {
             protocol: legato_proto::PROTOCOL_VERSION,
@@ -348,15 +365,22 @@ impl Engine {
             os: this_os(),
             screens: screens.clone(),
         };
-        let events = self.net.start_sessions(hello);
+        let audio_peers = route.as_ref().map(audio::Route::peers).unwrap_or_default();
+        let worker = route
+            .map(|route| audio::Worker::start(route, self.status.clone()))
+            .transpose()?;
+        let events = self.net.start_sessions_with_audio(hello, audio_peers);
         let ctx = Ctx {
             engine: self.clone(),
             config: self.config.subscribe(),
         };
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
         *self.run_commands.lock().unwrap() = Some(commands);
-        let result = run::run(ctx, screens, events, command_rx, stop).await;
+        let result = run::run(ctx, screens, events, command_rx, stop, worker.as_ref()).await;
         *self.run_commands.lock().unwrap() = None;
+        if let Some(worker) = worker {
+            worker.shutdown().await?;
+        }
         result
     }
 

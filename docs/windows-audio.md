@@ -1,7 +1,7 @@
 # Windows 11 audio backend
 
 `legato_audio::win::Backend` provides local I/O on Windows 11 x64 and ARM64.
-There is no app control or network transport in this phase. Listing active
+For CLI routing see [audio mirroring](audio.md). Listing active
 render endpoints reads their IDs, names and multimedia default without
 starting a stream. Playback opens only the selected ID in shared mode.
 A missing output is an error. Re-enumerate and explicitly choose another one.

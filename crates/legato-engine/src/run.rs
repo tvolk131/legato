@@ -146,6 +146,7 @@ pub(crate) async fn run(
     mut events: mpsc::UnboundedReceiver<SessionEvent>,
     mut commands: mpsc::UnboundedReceiver<RunCommand>,
     mut stop: oneshot::Receiver<()>,
+    audio: Option<&crate::audio::Worker>,
 ) -> Result<()> {
     platform::check_permissions()?;
     let mut screen_updates = ctx.engine.screen_updates();
@@ -490,6 +491,9 @@ pub(crate) async fn run(
                 let Some(event) = event else { break };
                 match event {
                     SessionEvent::Connected(session) => {
+                        if let Some(worker) = audio {
+                            worker.connected(&session);
+                        }
                         let next = MachineId(ids.len() as u32 + 1);
                         let machine = *ids.entry(session.peer).or_insert(next);
                         capture.send(CaptureCommand::SetRemap(machine, remap(&config, session.remote.os)));
@@ -690,6 +694,10 @@ pub(crate) async fn run(
                 }
             }
         }
+    }
+    // Revoke capture before potentially slow device and storage teardown.
+    if let Some(worker) = audio {
+        worker.request_stop();
     }
     if let Some(v) = viewing {
         let peer = v.peer;
