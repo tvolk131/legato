@@ -18,3 +18,8 @@ pub use controller::{Action, CaptureCommand, Controller, ControllerConfig, Event
 pub use keymap::KeyRemap;
 pub use layout::{Align, Layout, Machine, MachineId, Side};
 pub use receiver::{Inject, Receiver, ReceiverConfig};
+
+/// Whether `seq` comes after `last`, allowing for wrapping.
+fn newer(seq: u32, last: u32) -> bool {
+    (seq.wrapping_sub(last) as i32) > 0
+}

@@ -72,6 +72,7 @@ mod tests {
             peer,
             Instant::now(),
             Control::Enter {
+                visit: 1,
                 seq,
                 pos: Point::default(),
             },
@@ -79,8 +80,10 @@ mod tests {
         );
     }
 
-    fn motion(seq: u32) -> Datagram {
+    fn motion(after: u32, seq: u32) -> Datagram {
         Datagram::Motion {
+            visit: 1,
+            after,
             seq,
             pos: Point::new(10.0, 20.0),
         }
@@ -93,9 +96,9 @@ mod tests {
         enter(&mut input, peer(1), 100, &mut out);
         enter(&mut input, peer(2), 10, &mut out);
         out.clear();
-        assert!(!input.datagram(peer(1), motion(101), &mut out));
+        assert!(!input.datagram(peer(1), motion(100, 101), &mut out));
         assert!(out.is_empty());
-        assert!(input.datagram(peer(2), motion(11), &mut out));
+        assert!(input.datagram(peer(2), motion(10, 11), &mut out));
         assert_eq!(
             out,
             [Inject::MoveTo {
@@ -108,16 +111,16 @@ mod tests {
     fn motion_requires_an_active_visit_and_a_fresh_sequence() {
         let mut input = InputReceiver::new(Default::default());
         let mut out = Vec::new();
-        assert!(!input.datagram(peer(1), motion(1), &mut out));
+        assert!(!input.datagram(peer(1), motion(0, 1), &mut out));
         assert!(out.is_empty());
         enter(&mut input, peer(1), u32::MAX, &mut out);
         out.clear();
-        input.datagram(peer(1), motion(u32::MAX - 1), &mut out);
+        input.datagram(peer(1), motion(u32::MAX, u32::MAX - 1), &mut out);
         assert!(out.is_empty());
-        input.datagram(peer(1), motion(0), &mut out);
+        input.datagram(peer(1), motion(u32::MAX, 0), &mut out);
         assert_eq!(out.len(), 1, "sequence wraps normally");
         out.clear();
-        input.datagram(peer(1), motion(0), &mut out);
+        input.datagram(peer(1), motion(u32::MAX, 0), &mut out);
         input.datagram(
             peer(1),
             Datagram::Pointer {
@@ -133,6 +136,7 @@ mod tests {
         for end in [
             Control::Leave,
             Control::Enter {
+                visit: 2,
                 seq: 0,
                 pos: Point::default(),
             },
@@ -144,7 +148,7 @@ mod tests {
                 assert_eq!(input.driver, Some(peer(1)));
             }
             out.clear();
-            input.datagram(peer(1), motion(200), &mut out);
+            input.datagram(peer(1), motion(0, 200), &mut out);
             assert!(out.is_empty());
         }
     }
@@ -168,6 +172,8 @@ mod tests {
             peer(1),
             now,
             Control::Button {
+                visit: 1,
+                seq: 1,
                 button: Button::Left,
                 down: true,
                 pos: Point::default(),
@@ -224,7 +230,7 @@ mod tests {
         assert_eq!(input.driver, None);
         assert!(!input.receiver.is_controlled());
         out.clear();
-        input.datagram(peer(2), motion(1), &mut out);
+        input.datagram(peer(2), motion(0, 1), &mut out);
         assert!(out.is_empty());
     }
 }

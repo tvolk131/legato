@@ -28,6 +28,7 @@ use legato_proto::{Os, PAIR_ALPN, SESSION_ALPN};
 use n0_future::{Stream, StreamExt};
 use tokio::sync::mpsc;
 
+pub mod audio;
 mod framing;
 pub mod pairing;
 pub mod session;
@@ -336,7 +337,22 @@ impl Net {
         &self,
         hello: legato_proto::Hello,
     ) -> mpsc::UnboundedReceiver<SessionEvent> {
-        session::start(self.shared.clone(), self.endpoint.clone(), hello)
+        self.start_sessions_with_audio(hello, HashSet::new())
+    }
+
+    /// Advertise the optional audio feature only to the explicitly selected
+    /// peers. Negotiation alone never opens capture or playback.
+    pub fn start_sessions_with_audio(
+        &self,
+        hello: legato_proto::Hello,
+        audio_peers: HashSet<EndpointId>,
+    ) -> mpsc::UnboundedReceiver<SessionEvent> {
+        session::start(
+            self.shared.clone(),
+            self.endpoint.clone(),
+            hello,
+            audio_peers,
+        )
     }
 
     /// Stops all sessions (reconnecting stops too). Pairing keeps working.

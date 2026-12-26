@@ -84,9 +84,20 @@ that reposts the user's keys, such as some key remappers, therefore does not tak
 control until the pointer moves. Windows ignores all injected input here, including
 motion, clicks and scrolling.
 
-`Enter` carries a position and sequence baseline, without held modifiers or lock
-state. Caps Lock is synchronized separately using change clocks and an endpoint-ID
-tie-breaker. Num Lock and Scroll Lock are not shared. Automatic Secure Input
+`Enter` starts a fresh input visit, including on resume after a yield. Moving
+between the viewer and another screen on the same Mac during a drag keeps the
+visit. `Enter`, both `Button` edges and `Scroll` carry the visit ID, a wrapping
+32-bit sequence number and the absolute position. Each `Motion` datagram names
+its visit and the sequence of the last such reliable position. These boundaries
+keep a late move from turning a click into a drag. Within a visit the receiver
+holds at most one newer position that overtook its boundary, applying it after
+that event. If the final movement of a drag was lost, the receiver moves to
+the release position while the button is still held. `Pointer` reports follow
+the separate capture path for parking and viewer alignment.
+
+`Enter` carries no held modifiers or lock state. Caps Lock is synchronized
+separately using change clocks and an endpoint-ID tie-breaker. Num Lock and
+Scroll Lock are not shared. Automatic Secure Input
 switching prevention and a warning are not implemented; password-field behavior
 remains a manual validation gap. Windows elevated windows and the secure desktop
 also have injection restrictions; no SYSTEM service is provided.
@@ -104,7 +115,7 @@ by endpoint identity using mDNS, DNS/pkarr, and iroh relays, with direct-path
 upgrades where possible. Traffic is end-to-end encrypted.
 
 The session ALPN is `legato/1` and pairing uses `legato/pair/1`. The core wire
-version is 14. Both peers must upgrade together from protocol 13. The first
+version is 15. Both peers must upgrade together from older versions. The first
 message keeps protocol 13's greeting layout so either side can report a
 mismatch before exchanging feature offers. Use the same application build on
 both machines for hardware validation.
@@ -112,12 +123,13 @@ both machines for hardware validation.
 Each peer sends a length-prefixed Postcard sequence of at most 32 distinct
 `(feature, min, max)` triples after the greeting. All three fields are nonzero
 `u16` values. Each side selects the highest shared version per feature for this
-connection. Input (1) and layout (2) are required. If either lacks a shared
-version, the devices report an incompatibility and recommend updating both.
-Clipboard (3), files (4)
-and display (5) can be omitted independently. Clipboard files require both
-clipboard and files. Audio (6) is reserved and is not advertised. A negotiated
-feature describes protocol support. Local sharing settings still apply.
+connection. Input (1) requires version 2. Layout (2) requires version 1.
+If either lacks a shared version, the devices report an incompatibility and
+recommend updating both. Clipboard (3), files (4) and display (5) use version 1
+and can be omitted independently. Clipboard files require both clipboard and
+files. Audio (6) is optional and offered only to selected peers for that
+sharing run. A negotiated feature describes protocol support. Local sharing
+settings still apply.
 
 Each subsequent control frame has a little-endian `u32` length, then three
 little-endian `u16` fields for feature, selected version and message kind,
@@ -187,3 +199,18 @@ on AppKit's main thread at 20 Hz while streaming, sent reliably when it changes,
 and mapped to stock Windows cursors. Custom/unavailable shapes fall back to arrow.
 No cursor bitmap is transmitted. The complete two-machine cursor interaction and
 physical-GPU performance still need hardware checks.
+
+## Audio transport
+
+Audio v1 requires both peers to include the other in their local audio selection.
+Ordinary input sessions omit this feature. The source offers a nonzero stream ID,
+the output owner accepts it, and the source confirms that capture started.
+Either peer can stop that ID. These messages use reliable feature 6 controls
+with kinds 1 through 4 respectively. The physical endpoint ID stays local.
+
+Each media datagram contains tag `0xa1`, a little-endian `u64` stream ID, a
+wrapping little-endian `u32` sequence number and 1 to 1,000 bytes of Opus
+(10 ms stereo at 48 kHz). Sequence numbers advance on congestion loss. Senders
+reserve 4 KiB of the 8 KiB QUIC datagram queue for input. Each connection has
+a separate 12-packet audio inbox, dropping oldest first. Control overflow
+fails the audio route. Audio never goes through the pointer event queue.
