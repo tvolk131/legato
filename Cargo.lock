@@ -3135,6 +3135,8 @@ name = "legato-audio"
 version = "0.3.0-alpha.35"
 dependencies = [
  "anyhow",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
