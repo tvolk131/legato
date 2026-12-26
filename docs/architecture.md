@@ -116,8 +116,9 @@ connection. Input (1) and layout (2) are required. If either lacks a shared
 version, the devices report an incompatibility and recommend updating both.
 Clipboard (3), files (4)
 and display (5) can be omitted independently. Clipboard files require both
-clipboard and files. Audio (6) is reserved and is not advertised. A negotiated
-feature describes protocol support. Local sharing settings still apply.
+clipboard and files. Audio (6) is optional and offered only to selected peers
+for that sharing run. A negotiated feature describes protocol support.
+Local sharing settings still apply.
 
 Each subsequent control frame has a little-endian `u32` length, then three
 little-endian `u16` fields for feature, selected version and message kind,
@@ -187,3 +188,18 @@ on AppKit's main thread at 20 Hz while streaming, sent reliably when it changes,
 and mapped to stock Windows cursors. Custom/unavailable shapes fall back to arrow.
 No cursor bitmap is transmitted. The complete two-machine cursor interaction and
 physical-GPU performance still need hardware checks.
+
+## Audio transport
+
+Audio v1 requires both peers to include the other in their local audio selection.
+Ordinary input sessions omit this feature. The source offers a nonzero stream ID,
+the output owner accepts it, and the source confirms that capture started.
+Either peer can stop that ID. These messages use reliable feature 6 controls
+with kinds 1 through 4 respectively. The physical endpoint ID stays local.
+
+Each media datagram contains tag `0xa1`, a little-endian `u64` stream ID, a
+wrapping little-endian `u32` sequence number and 1 to 1,000 bytes of Opus
+(10 ms stereo at 48 kHz). Sequence numbers advance on congestion loss. Senders
+reserve 4 KiB of the 8 KiB QUIC datagram queue for input. Each connection has
+a separate 12-packet audio inbox, dropping oldest first. Control overflow
+fails the audio route. Audio never goes through the pointer event queue.
