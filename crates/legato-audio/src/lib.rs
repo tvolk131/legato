@@ -53,3 +53,6 @@ pub trait AudioBackend {
         render: impl FnMut(&mut [Frame], u32) + Send + 'static,
     ) -> Result<Self::Playback>;
 }
+
+#[cfg(windows)]
+pub mod win;
