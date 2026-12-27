@@ -1,10 +1,10 @@
-//! Headless receiver replays. Run the protocol 13 reproducer with
-//! `cargo test --locked -p legato-core --test input_replay -- --ignored`.
+//! Headless receiver replays. Run with
+//! `cargo test --locked -p legato-core --test input_replay`.
 
 use std::time::{Duration, Instant};
 
 use legato_core::{Inject, Receiver, ReceiverConfig};
-use legato_proto::{Button, Control, Datagram, Point};
+use legato_proto::{Button, Control, Datagram, Point, Scroll};
 
 #[derive(Debug)]
 enum Input {
@@ -19,6 +19,8 @@ enum Input {
 struct Script {
     arrivals: Vec<(u64, Input)>,
     control_tail: u64,
+    visit: u32,
+    boundary: u32,
 }
 
 impl Script {
@@ -32,12 +34,50 @@ impl Script {
     }
 
     fn reliable(&mut self, sent: u64, delay: u64, msg: Control) {
+        if let Control::Enter { seq, .. }
+        | Control::Button { seq, .. }
+        | Control::Scroll { seq, .. } = msg
+        {
+            self.boundary = seq;
+        }
         self.arrive(sent + delay, Input::Control(msg));
+    }
+
+    fn enter(&mut self, sent: u64, delay: u64, seq: u32, x: f64) {
+        self.visit = self.visit.wrapping_add(1);
+        self.reliable(
+            sent,
+            delay,
+            Control::Enter {
+                visit: self.visit,
+                seq,
+                pos: pos(x),
+            },
+        );
+    }
+
+    fn button(&mut self, sent: u64, delay: u64, seq: u32, down: bool, x: f64) {
+        self.reliable(
+            sent,
+            delay,
+            Control::Button {
+                visit: self.visit,
+                seq,
+                button: Button::Left,
+                down,
+                pos: pos(x),
+            },
+        );
     }
 
     /// One delay per copy. An empty slice loses the datagram.
     fn motion(&mut self, sent: u64, seq: u32, x: f64, delays: &[u64]) {
-        let msg = Datagram::Motion { seq, pos: pos(x) };
+        let msg = Datagram::Motion {
+            visit: self.visit,
+            after: self.boundary,
+            seq,
+            pos: pos(x),
+        };
         for delay in delays {
             self.arrive(sent + delay, Input::Datagram(msg));
         }
@@ -76,20 +116,8 @@ fn pos(x: f64) -> Point {
     Point::new(x, 10.0)
 }
 
-fn enter(seq: u32, x: f64) -> Control {
-    Control::Enter { seq, pos: pos(x) }
-}
-
 fn moved(x: f64) -> Inject {
     Inject::MoveTo { pos: pos(x) }
-}
-
-fn button(down: bool, x: f64) -> Control {
-    Control::Button {
-        button: Button::Left,
-        down,
-        pos: pos(x),
-    }
 }
 
 fn clicked(down: bool, x: f64, clicks: u8) -> Inject {
@@ -118,7 +146,7 @@ fn typed(down: bool, repeat: bool) -> Inject {
 #[test]
 fn motion_survives_loss_reordering_and_duplication_across_wrap() {
     let mut s = Script::default();
-    s.reliable(0, 0, enter(u32::MAX - 2, 0.0));
+    s.enter(0, 0, u32::MAX - 2, 0.0);
     s.motion(1, u32::MAX - 1, 10.0, &[8]);
     s.motion(2, u32::MAX, 20.0, &[]);
     s.motion(3, 0, 30.0, &[1, 5]);
@@ -133,7 +161,7 @@ fn motion_survives_loss_reordering_and_duplication_across_wrap() {
 #[test]
 fn repeat_starts_at_delivery_and_stops_on_a_release_at_the_deadline() {
     let mut s = Script::default();
-    s.reliable(0, 10, enter(10, 0.0));
+    s.enter(0, 10, 10, 0.0);
     s.reliable(1, 0, key(true)); // waits behind Enter
     s.reliable(100, 0, key(true)); // duplicate down must not restart repeat
     s.reliable(576, 0, key(false));
@@ -154,14 +182,14 @@ fn repeat_starts_at_delivery_and_stops_on_a_release_at_the_deadline() {
 #[test]
 fn lost_motion_and_repeated_button_edges_still_give_one_double_click() {
     let mut s = Script::default();
-    s.reliable(0, 0, enter(10, 0.0));
+    s.enter(0, 0, 10, 0.0);
     s.motion(1, 11, 80.0, &[]);
-    s.reliable(2, 0, button(true, 80.0));
-    s.reliable(3, 0, button(true, 80.0));
-    s.reliable(4, 0, button(false, 80.0));
-    s.reliable(5, 0, button(false, 80.0));
-    s.reliable(100, 0, button(true, 80.0));
-    s.reliable(101, 0, button(false, 80.0));
+    s.button(2, 0, 12, true, 80.0);
+    s.button(3, 0, 13, true, 80.0);
+    s.button(4, 0, 14, false, 80.0);
+    s.button(5, 0, 15, false, 80.0);
+    s.button(100, 0, 16, true, 80.0);
+    s.button(101, 0, 17, false, 80.0);
 
     assert_eq!(
         s.replay(),
@@ -184,14 +212,14 @@ fn ending_a_visit_releases_held_input_once_and_cancels_repeat() {
     ] {
         let ending = format!("{end:?}");
         let mut s = Script::default();
-        s.reliable(0, 0, enter(10, 0.0));
+        s.enter(0, 0, 10, 0.0);
         s.reliable(1, 0, key(true));
-        s.reliable(2, 0, button(true, 0.0));
-        s.motion(3, 11, 40.0, &[0]);
-        s.motion(4, 12, 80.0, &[600]); // old visit, after the first repeat was due
+        s.button(2, 0, 11, true, 0.0);
+        s.motion(3, 12, 40.0, &[0]);
+        s.motion(4, 13, 80.0, &[600]); // old visit, after the first repeat was due
         s.arrive(5, end);
         s.reliable(6, 0, key(false));
-        s.reliable(7, 0, button(false, 80.0));
+        s.button(7, 0, 14, false, 80.0);
 
         let mut expected = vec![
             (0, moved(0.0)),
@@ -209,14 +237,15 @@ fn ending_a_visit_releases_held_input_once_and_cancels_repeat() {
 #[test]
 fn handover_releases_the_old_drag_and_only_moves_for_the_new_visit() {
     let mut s = Script::default();
-    s.reliable(0, 0, enter(10, 0.0));
-    s.reliable(1, 0, button(true, 0.0));
-    s.motion(2, 11, 40.0, &[0, 4]);
-    s.motion(3, 12, 80.0, &[4]); // arrives during the new drag
-    s.reliable(4, 0, enter(13, 20.0));
-    s.reliable(5, 0, button(true, 20.0));
-    s.motion(6, 14, 30.0, &[2]);
-    s.reliable(9, 0, button(false, 30.0));
+    s.enter(0, 0, 10, 0.0);
+    s.button(1, 0, 11, true, 0.0);
+    s.motion(2, 12, 40.0, &[0, 4]);
+    s.motion(3, 13, 80.0, &[4]); // arrives during the new drag
+    // Reuse the entire sequence range so only visit identity can distinguish them.
+    s.enter(4, 0, 10, 20.0);
+    s.button(5, 0, 11, true, 20.0);
+    s.motion(6, 12, 30.0, &[2]);
+    s.button(9, 0, 13, false, 30.0);
 
     assert_eq!(
         s.replay(),
@@ -234,14 +263,13 @@ fn handover_releases_the_old_drag_and_only_moves_for_the_new_visit() {
 }
 
 #[test]
-#[ignore = "protocol 13 buttons lack a motion sequence, so delayed pre-click motion injects a drag"]
 fn delayed_motion_before_a_click_must_not_turn_it_into_a_drag() {
     let mut s = Script::default();
-    s.reliable(0, 0, enter(10, 0.0));
+    s.enter(0, 0, 10, 0.0);
     s.motion(1, 11, 40.0, &[3]);
     s.motion(2, 12, 80.0, &[3]);
-    s.reliable(3, 0, button(true, 80.0));
-    s.reliable(6, 0, button(false, 80.0));
+    s.button(3, 0, 13, true, 80.0);
+    s.button(6, 0, 14, false, 80.0);
 
     assert_eq!(
         s.replay(),
@@ -249,6 +277,103 @@ fn delayed_motion_before_a_click_must_not_turn_it_into_a_drag() {
             (0, moved(0.0)),
             (3, clicked(true, 80.0, 1)),
             (6, clicked(false, 80.0, 1)),
+        ]
+    );
+}
+
+#[test]
+fn motion_overtaking_each_button_edge_waits_for_the_right_button_state() {
+    let mut s = Script::default();
+    s.enter(0, 0, u32::MAX - 3, 0.0);
+    s.motion(1, u32::MAX - 2, 20.0, &[8]);
+    s.button(2, 5, u32::MAX - 1, true, 20.0);
+    s.motion(3, u32::MAX, 30.0, &[2, 6]);
+    s.motion(4, 0, 40.0, &[0, 5]);
+    s.motion(8, 1, 50.0, &[0]);
+    s.button(10, 5, 2, false, 50.0);
+    s.motion(11, 3, 60.0, &[0, 8]);
+    s.motion(12, 4, 70.0, &[0, 7]);
+
+    assert_eq!(
+        s.replay(),
+        [
+            (0, moved(0.0)),
+            (7, clicked(true, 20.0, 1)),
+            (7, moved(40.0)),
+            (8, moved(50.0)),
+            (15, clicked(false, 50.0, 1)),
+            (15, moved(70.0)),
+        ]
+    );
+}
+
+#[test]
+fn lost_final_drag_motion_is_applied_before_release_and_late_copies_are_ignored() {
+    let mut s = Script::default();
+    s.enter(0, 0, u32::MAX - 3, 0.0);
+    s.button(1, 0, u32::MAX - 2, true, 0.0);
+    s.motion(2, u32::MAX - 1, 20.0, &[3, 4]);
+    s.motion(3, u32::MAX, 40.0, &[]);
+    s.button(4, 0, 0, false, 40.0);
+    s.motion(7, 1, 50.0, &[0]);
+
+    assert_eq!(
+        s.replay(),
+        [
+            (0, moved(0.0)),
+            (1, clicked(true, 0.0, 1)),
+            (4, moved(40.0)),
+            (4, clicked(false, 40.0, 1)),
+            (7, moved(50.0)),
+        ]
+    );
+}
+
+#[test]
+fn post_click_motion_cannot_turn_a_stalled_stationary_click_into_a_drag() {
+    let mut s = Script::default();
+    s.enter(0, 0, 1, 0.0);
+    s.button(1, 10, 2, true, 0.0);
+    s.button(2, 0, 3, false, 0.0);
+    s.motion(3, 4, 80.0, &[0, 2, 9]);
+
+    assert_eq!(
+        s.replay(),
+        [
+            (0, moved(0.0)),
+            (11, clicked(true, 0.0, 1)),
+            (11, clicked(false, 0.0, 1)),
+            (11, moved(80.0)),
+        ]
+    );
+}
+
+#[test]
+fn scroll_uses_its_reliable_position_before_applying_later_motion() {
+    let mut s = Script::default();
+    let scroll = Scroll::Wheel { x: 0.0, y: 120.0 };
+    s.enter(0, 0, 10, 0.0);
+    s.motion(1, 11, 40.0, &[8]);
+    s.motion(2, 12, 80.0, &[]);
+    s.reliable(
+        3,
+        4,
+        Control::Scroll {
+            visit: s.visit,
+            seq: 13,
+            pos: pos(80.0),
+            scroll,
+        },
+    );
+    s.motion(4, 14, 100.0, &[0, 5]);
+
+    assert_eq!(
+        s.replay(),
+        [
+            (0, moved(0.0)),
+            (7, moved(80.0)),
+            (7, Inject::Scroll(scroll)),
+            (7, moved(100.0)),
         ]
     );
 }

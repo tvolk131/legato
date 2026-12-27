@@ -14,6 +14,86 @@ async fn app() -> (tempfile::TempDir, App) {
 }
 
 #[tokio::test]
+async fn reopening_the_same_display_ignores_old_window_and_end_notifications() {
+    let (_dir, mut app) = app().await;
+    let peer = iroh::SecretKey::from_bytes(&[11; 32]).public();
+    let old = window::Id::unique();
+    let current = window::Id::unique();
+    app.viewer = Some(Viewer {
+        generation: 2,
+        peer,
+        window: current,
+        pictures: app.engine.viewer_frames(),
+        cursor: app.engine.viewer_cursor(),
+        showing: false,
+        repaint: None,
+        stats: None,
+        fullscreen: false,
+        full_screen_on_open: false,
+        scale: 1.,
+        position: Some(iced::Point::ORIGIN),
+        size: Some(Size::new(1280., 720.)),
+        changes: 3,
+        asked: (640, 360),
+    });
+    app.model.viewing = Some(peer);
+    for message in [
+        Message::ViewerShowing(Some(1)),
+        Message::ViewerSettled(old, 3),
+        Message::WindowClosed(old),
+        Message::Status(Status::ExtendEnded {
+            id: peer,
+            generation: 1,
+            reason: "old failure".into(),
+        }),
+    ] {
+        let _ = app.update(message);
+    }
+    let view = app.viewer.as_ref().unwrap();
+    assert_eq!(view.window, current);
+    assert_eq!(view.asked, (640, 360));
+    assert!(!view.showing);
+    assert_eq!(app.model.viewing, Some(peer));
+    let _ = app.update(Message::Status(Status::ExtendEnded {
+        id: peer,
+        generation: 2,
+        reason: String::new(),
+    }));
+    assert!(app.viewer.is_none() && app.model.viewing.is_none());
+}
+
+#[tokio::test]
+async fn the_first_picture_after_reopen_wakes_the_view_even_if_close_was_coalesced() {
+    let frame = |generation| {
+        Arc::new(legato_engine::Picture {
+            generation,
+            uploads: Default::default(),
+            nv12: legato_screen::Nv12 {
+                width: 2,
+                height: 2,
+                stride: 2,
+                data: vec![0; 6],
+            },
+            decoded_at: std::time::Instant::now(),
+            mac: Duration::ZERO,
+            network: Duration::ZERO,
+            decode: Duration::ZERO,
+        })
+    };
+    let (tx, rx) = tokio::sync::watch::channel(Some(frame(1)));
+    let mut stream = std::pin::pin!(frame_updates(rx));
+    assert_matches!(stream.next().await, Some(Message::ViewerShowing(Some(1))));
+    tx.send_replace(None);
+    tx.send_replace(Some(frame(2)));
+    assert_matches!(
+        timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap(),
+        Some(Message::ViewerShowing(Some(2)))
+    );
+}
+
+#[tokio::test]
 async fn transfer_failures_survive_navigation_and_success_until_dismissed() {
     let (_dir, mut app) = app().await;
     let peer = iroh::SecretKey::from_bytes(&[11; 32]).public();
@@ -287,14 +367,14 @@ async fn unpair_requires_confirmation_and_removes_only_the_selected_peer() {
 #[tokio::test]
 async fn watch_subscription_delivers_initial_and_latest_values_then_closes() {
     let (tx, rx) = tokio::sync::watch::channel(false);
-    let mut stream = std::pin::pin!(watch_stream(rx, |value| Message::ViewerShowing(*value)));
-    assert_matches!(stream.next().await, Some(Message::ViewerShowing(false)));
+    let mut stream = std::pin::pin!(watch_stream(rx, |value| Message::Stats(*value)));
+    assert_matches!(stream.next().await, Some(Message::Stats(false)));
     // These updates must neither deadlock on a retained read guard nor replay every
     // intermediate value when the UI next polls the subscription.
     tx.send_replace(true);
     tx.send_replace(false);
     tx.send_replace(true);
-    assert_matches!(stream.next().await, Some(Message::ViewerShowing(true)));
+    assert_matches!(stream.next().await, Some(Message::Stats(true)));
     drop(tx);
     assert!(stream.next().await.is_none());
 }

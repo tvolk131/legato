@@ -1242,6 +1242,7 @@ fn gpu_renders_the_dialogs_and_the_viewer() {
     let mut data = vec![102u8; (w * h) as usize];
     data.extend(std::iter::repeat_n([81u8, 215u8], (w * h / 4) as usize).flatten());
     let frame = std::sync::Arc::new(legato_engine::Picture {
+        generation: 1,
         uploads: Default::default(),
         nv12: legato_screen::Nv12 {
             width: w,

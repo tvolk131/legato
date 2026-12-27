@@ -470,6 +470,7 @@ mod tests {
     #[test]
     fn remote_cursor_only_applies_over_the_live_letterboxed_picture() {
         let frame = std::sync::Arc::new(legato_engine::Picture {
+            generation: 1,
             uploads: Default::default(),
             nv12: legato_screen::Nv12 {
                 width: 1920,

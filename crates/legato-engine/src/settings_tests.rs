@@ -41,7 +41,9 @@ async fn old_peer_policies_cannot_replace_newer_committed_settings() {
         controller: Some(controller.into()),
         updated_at,
     };
-    engine.apply_control_mode(mode("first", 10)).unwrap();
+    engine
+        .apply_control_mode(mode("first", 10), || true)
+        .unwrap();
     // The sharing loop could still have the old snapshot while a local edit commits.
     engine
         .update_config(|c| {
@@ -50,16 +52,64 @@ async fn old_peer_policies_cannot_replace_newer_committed_settings() {
         })
         .unwrap();
     let changes = engine.config_updates();
-    engine.apply_control_mode(mode("stale", 20)).unwrap();
+    engine
+        .apply_control_mode(mode("stale", 20), || true)
+        .unwrap();
     assert!(!changes.has_changed().unwrap());
     assert_eq!(engine.config().control.controller.as_deref(), Some("local"));
-    engine.apply_control_mode(mode("newest", 40)).unwrap();
+    engine
+        .apply_control_mode(mode("newest", 40), || true)
+        .unwrap();
     assert!(changes.has_changed().unwrap());
     assert_eq!(
         engine.config().control.controller.as_deref(),
         Some("newest")
     );
     assert_eq!(config::load(dir.path()).unwrap(), engine.config());
+}
+
+#[tokio::test]
+async fn competing_controller_changes_converge_in_every_delivery_order() {
+    let mode = |id: Option<&str>, updated_at| legato_proto::ControlMode {
+        controller: id.map(str::to_owned),
+        updated_at,
+    };
+    let changes = [mode(None, 42), mode(Some("a"), 42), mode(Some("b"), 42)];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::start(Some(dir.path().into()), "test")
+            .await
+            .unwrap();
+        for index in order {
+            engine
+                .apply_control_mode(changes[index].clone(), || true)
+                .unwrap();
+        }
+        let control = engine.config().control;
+        assert_eq!(control.updated_at, 42);
+        assert!(control.allows("b"));
+        assert!(!control.allows("a"));
+        assert_eq!(config::load(dir.path()).unwrap().control, control);
+
+        // Relays repeat the winning value without inventing a new change.
+        let updates = engine.config_updates();
+        for change in &changes {
+            engine.apply_control_mode(change.clone(), || true).unwrap();
+        }
+        engine.apply_control_mode(mode(None, 99), || false).unwrap();
+        assert!(!updates.has_changed().unwrap());
+        engine.apply_control_mode(mode(None, 43), || true).unwrap();
+        let control = engine.config().control;
+        assert!(control.allows("a") && control.allows("b"));
+        assert_eq!(config::load(dir.path()).unwrap().control, control);
+    }
 }
 
 #[tokio::test]
