@@ -22,6 +22,20 @@ Published alpha packages through alpha.30 used ad-hoc Mac signatures and may nee
 
 Finder drag-out, custom cursor images, and Windows secure-desktop control are outside the current feature set. Automatic prevention of switching during macOS Secure Input is not implemented; password-field behavior remains a validation gap.
 
+## Share audio
+
+In **Audio** on the computer with the headphones or speakers, choose that
+output and allow the paired computers you want to hear. On each of those
+computers, choose the receiving computer in **Audio**. For example, choose
+your headphones on the Mac and allow your PC, then choose the Mac on Windows.
+
+**The original sound keeps playing locally.** Mirroring can include calls,
+notifications and browser audio. Each end must opt in. Use **Remember this
+arrangement** on both ends to reconnect across launches. See the
+[audio guide](https://github.com/tvolk131/legato/blob/main/docs/audio.md)
+for mixing, permissions and recovery. Upgrade both computers together for
+protocol 16.
+
 ## Command line and source builds
 
 The Mac archive includes `legato`; the Windows archive keeps the CLI at `cli/legato.exe` so its name does not conflict with the app. Add that directory to PATH or invoke its executable by path.
@@ -47,7 +61,9 @@ Finally, on both machines:
 legato run      # start sharing; Ctrl+C to stop
 ```
 
-Starting in 0.4.0-alpha.1, you can use [opt-in audio mirroring](https://github.com/tvolk131/legato/blob/main/docs/audio.md) from the CLI. Choose the speaker or headphones on the computer that owns them. Other computers keep playing their sound locally. Both ends must opt in for that run.
+A plain `legato run` leaves audio off, even with saved app settings. The
+[audio guide](https://github.com/tvolk131/legato/blob/main/docs/audio.md)
+covers explicit CLI options for one run.
 
 To build the app and CLI from source on a supported OS, install Rust 1.99+ and native build tools (Xcode command-line tools on Mac; MSVC C++ tools and Windows SDK on Windows), then run:
 
@@ -60,6 +76,10 @@ native/macos/build-app.sh            # the Mac app; needs Swift 6.2+ and the mac
 The executables are under `target/debug/`; the Mac app is `target/swiftui/Legato.app` (see [native/macos](https://github.com/tvolk131/legato/blob/main/native/macos/README.md)). Development builds have their own permission context. See [TESTING.md](https://github.com/tvolk131/legato/blob/main/TESTING.md) for checks and opt-in hardware tests.
 
 ## Diagnostics and documentation
+
+Open **Diagnostics** while sharing to see connection, audio and viewer metrics.
+**Save last 30 seconds** writes a local JSON report to Downloads. See the
+[measurements and privacy guide](https://github.com/tvolk131/legato/blob/main/docs/diagnostics.md).
 
 App logs are `legato-app.log` and `legato-app.previous.log` in the per-user state directory. `legato doctor` prints diagnostics; `LEGATO_LOG` controls verbosity. Paths, configuration, file destinations, and limits are in the [configuration guide](https://github.com/tvolk131/legato/blob/main/docs/configuration.md).
 
