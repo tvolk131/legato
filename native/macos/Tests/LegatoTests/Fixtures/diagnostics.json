@@ -1,34 +1,34 @@
 {
   "metrics": [
     {
-      "section": "Connection",
-      "label": "Windows PC",
-      "value": "Direct · 2 ms"
+      "section": "Connection 1",
+      "label": "Path",
+      "value": "Direct"
     },
     {
-      "section": "Audio",
-      "label": "Output",
-      "value": "MacBook Pro · Studio Headphones"
+      "section": "Playback 1",
+      "label": "Buffer / target",
+      "value": "30 / 40 ms"
     },
     {
-      "section": "Audio",
-      "label": "Buffer",
-      "value": "30 ms"
+      "section": "Playback 1",
+      "label": "Clock correction",
+      "value": "+120 ppm"
     },
     {
-      "section": "Connection",
-      "label": "Travel laptop",
-      "value": "Disconnected"
+      "section": "Connection 1",
+      "label": "Round trip",
+      "value": "2.00 ms"
     },
     {
-      "section": "Audio",
-      "label": "Packets dropped",
-      "value": "0"
+      "section": "Playback 1",
+      "label": "Late / dropped",
+      "value": "1 / 0"
     },
     {
       "section": "Display",
-      "label": "Resolution",
-      "value": "3840 × 2160"
+      "label": "Stream",
+      "value": "3840×2160 · 59.8 fps"
     }
   ]
 }

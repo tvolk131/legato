@@ -72,10 +72,10 @@ import Testing
     @Test func testDiagnosticsPanel() throws {
         let model = fixture()
         let dashboard = try panelFixture("diagnostics", Dashboard.self)
-        #expect(dashboard.groups.map(\.id) == ["Connection", "Audio", "Display"])
-        #expect(dashboard.groups.first?.metrics.map(\.label) == ["Windows PC", "Travel laptop"])
+        #expect(dashboard.groups.map(\.id) == ["Connection 1", "Playback 1", "Display"])
+        #expect(dashboard.groups.first?.metrics.map(\.label) == ["Path", "Round trip"])
         model.diagnostics = dashboard
-        model.savedDiagnostics = "/Users/me/Library/Application Support/Legato/diagnostics-2026-12-12.json"
+        model.savedDiagnostics = "/Users/me/Downloads/Legato-diagnostics-a3Yz12.json"
         try assertSnapshot("diagnostics", view: DiagnosticsView(model: model), size: CGSize(width: 610, height: 560))
     }
 

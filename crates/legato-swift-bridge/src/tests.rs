@@ -307,12 +307,12 @@ fn panel_fixtures_match_the_swift_contract() {
     };
     let dashboard = Dashboard {
         metrics: vec![
-            metric("Connection", "Windows PC", "Direct · 2 ms"),
-            metric("Audio", "Output", "MacBook Pro · Studio Headphones"),
-            metric("Audio", "Buffer", "30 ms"),
-            metric("Connection", "Travel laptop", "Disconnected"),
-            metric("Audio", "Packets dropped", "0"),
-            metric("Display", "Resolution", "3840 × 2160"),
+            metric("Connection 1", "Path", "Direct"),
+            metric("Playback 1", "Buffer / target", "30 / 40 ms"),
+            metric("Playback 1", "Clock correction", "+120 ppm"),
+            metric("Connection 1", "Round trip", "2.00 ms"),
+            metric("Playback 1", "Late / dropped", "1 / 0"),
+            metric("Display", "Stream", "3840×2160 · 59.8 fps"),
         ],
     };
     contract_fixture("diagnostics", &dashboard);
