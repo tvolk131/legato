@@ -74,7 +74,7 @@ impl Session {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.conn.close_reason().is_some()
+        !self.is_active() || self.conn.close_reason().is_some()
     }
 
     /// False means transient congestion. Advance the sequence number anyway
@@ -84,6 +84,7 @@ impl Session {
             self.audio.is_some(),
             "audio sharing is unavailable for this peer"
         );
+        ensure!(self.is_active(), "audio session ended");
         let packet = header.encode(opus).context("invalid Opus packet length")?;
         if self.conn.datagram_send_buffer_space() < INPUT_RESERVE + packet.len() {
             return Ok(false);

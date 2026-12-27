@@ -48,6 +48,21 @@ Physical displays are re-enumerated once a second outside the input loop, even
 when sharing is stopped. The Mac virtual display is excluded from the physical
 shared desk. Changes update the UI, peers, and capture geometry.
 
+The newest handshake attempt for a paired device owns registration and any
+connection error. A disconnect closes that session's event sender before
+announcing the end. A reconnect gets a fresh engine machine ID, even for the
+same paired endpoint. Capture actions, input ownership, local takeover reports,
+queued policy edits and transfer completions are scoped to the connection.
+The injection thread releases held input when the connection ends or its
+controller loses permission. Work already handed to the OS can still finish.
+
+Both sides apply the control policy to outgoing and incoming input. Policy
+edits advance the saved clock at least one step, even within a second. The
+highest clock wins. For equal clocks a designated controller wins over
+follow-input, then the lexicographically greater ID or prefix wins. Relaying a
+winning setting preserves its clock. A later change can select either mode.
+Clock skew can still affect which independent edit wins.
+
 ## Pointer and held input
 
 There is one shared pointer position. The computer hosting the physical screen
@@ -125,11 +140,14 @@ Each peer sends a length-prefixed Postcard sequence of at most 32 distinct
 `u16` values. Each side selects the highest shared version per feature for this
 connection. Input (1) requires version 2. Layout (2) requires version 1.
 If either lacks a shared version, the devices report an incompatibility and
-recommend updating both. Clipboard (3), files (4) and display (5) use version 1
-and can be omitted independently. Clipboard files require both clipboard and
-files. Audio (6) is optional and offered only to selected peers for that
-sharing run. A negotiated feature describes protocol support. Local sharing
-settings still apply.
+recommend updating both. Clipboard (3), files (4) and display (5) can be
+omitted independently. Clipboard files require both clipboard and files.
+Audio (6) is optional and offered only to selected peers for that sharing run.
+A negotiated feature describes protocol support. Local sharing settings still apply.
+
+Clipboard and display each require feature version 2. A peer offering only
+version 1 of one of these features disables just that feature. Explicit file
+transfers still use files version 1.
 
 Each subsequent control frame has a little-endian `u32` length, then three
 little-endian `u16` fields for feature, selected version and message kind,
@@ -143,8 +161,8 @@ features. Pairing and file acknowledgments retain their existing framing.
 
 | Transport | Contents |
 | --- | --- |
-| One reliable bidirectional control stream | Hello, feature offers, input except motion, placement/screens, control policy, Caps Lock, extra-display lifecycle and cursor shapes |
-| Unreliable datagrams | Absolute `Motion` and shared-pointer `Pointer` reports with sequence numbers |
+| One reliable bidirectional control stream | Hello, feature offers, input except motion, placement/screens, control policy, Caps Lock, extra-display lifecycle, cursor shapes and audio signaling |
+| Unreliable datagrams | Absolute `Motion` and shared-pointer `Pointer` reports with sequence numbers, and tagged Opus frames |
 | Unidirectional streams | Clipboard text/PNG blobs and one ordered H.264 stream per video track |
 | Bidirectional streams per file/directory | Header, file bytes if present, and acknowledgment after writing/flushing or creating a directory |
 
@@ -161,6 +179,17 @@ with arboard. Copied text and PNG images are pushed to connected peers while
 sharing, with echo suppression. It does not wait for a pointer switch, send
 clipboard offers, or transmit HTML. Copied files use the file-transfer path and
 become pasteable only after the complete batch arrives.
+
+Each clipboard blob carries a little-endian 64-bit copy number before its
+length. Clipboard files use the same counter in the batch ID, allocated before
+the folder scan. Only a newer number on that connection can supersede a copy.
+Across senders, the latest new header observed locally wins. A local clipboard
+edit, cancellation, disconnect or settings toggle can invalidate a pending
+write. The worker checks again after image decoding and reports files ready
+only after the OS accepts the list. Change counters are polled and the native
+write is not atomic with the last check. A remote copy whose first header has
+yet to arrive cannot be ordered against a local edit. Superseded or interrupted
+transfers can leave completed files in the temporary cache until cleanup.
 
 Explicit sends and Windows edge drags save into `Downloads/Legato`; clipboard
 files use a temporary cache. Folder scans preserve empty directories and internal
@@ -193,8 +222,12 @@ validate logical points, backing pixels, and refresh, selecting a matching mode
 when necessary. Historical user recovery does not establish the underlying cause;
 repeat the Windows-options sequence on a release candidate.
 
-The pointer over an uncovered viewer picture forms a portal into the Mac. A
-viewer-generation token rejects stale state after reopen. Cursor shape is sampled
+The pointer over an uncovered viewer picture forms a portal into the Mac. Each
+viewer request has a fresh generation shared by every display control and both
+video tracks. Each track sends this little-endian 64-bit value after its track
+byte. The engine checks it before starting a decoder. Window callbacks and end
+notifications also identify the viewer they belong to, so a delayed close
+cannot tear down a reopened viewer. Cursor shape is sampled
 on AppKit's main thread at 20 Hz while streaming, sent reliably when it changes,
 and mapped to stock Windows cursors. Custom/unavailable shapes fall back to arrow.
 No cursor bitmap is transmitted. The complete two-machine cursor interaction and

@@ -27,7 +27,7 @@ impl Control {
             | Self::CursorShape { .. }
             | Self::ExtendStop { .. }
             | Self::Keyframe { .. }
-            | Self::ExtendResize(_)
+            | Self::ExtendResize { .. }
             | Self::ExtendArrange { .. } => DISPLAY,
         }
     }
@@ -73,10 +73,17 @@ impl Control {
             } => header.frame(1, (request, generation)),
             Self::Extended { generation, bounds } => header.frame(2, (generation, bounds)),
             Self::CursorShape { generation, shape } => header.frame(3, (generation, shape)),
-            Self::ExtendStop { reason } => header.frame(4, reason),
-            Self::Keyframe { track } => header.frame(5, track),
-            Self::ExtendResize(request) => header.frame(6, request),
-            Self::ExtendArrange { origin, picture } => header.frame(7, (origin, picture)),
+            Self::ExtendStop { generation, reason } => header.frame(4, (generation, reason)),
+            Self::Keyframe { generation, track } => header.frame(5, (generation, track)),
+            Self::ExtendResize {
+                generation,
+                request,
+            } => header.frame(6, (generation, request)),
+            Self::ExtendArrange {
+                generation,
+                origin,
+                picture,
+            } => header.frame(7, (generation, origin, picture)),
         }
     }
 
@@ -166,16 +173,28 @@ impl Control {
                 let (generation, shape) = fields(body)?;
                 Self::CursorShape { generation, shape }
             }
-            (DISPLAY, 4) => Self::ExtendStop {
-                reason: fields(body)?,
-            },
-            (DISPLAY, 5) => Self::Keyframe {
-                track: fields(body)?,
-            },
-            (DISPLAY, 6) => Self::ExtendResize(fields(body)?),
+            (DISPLAY, 4) => {
+                let (generation, reason) = fields(body)?;
+                Self::ExtendStop { generation, reason }
+            }
+            (DISPLAY, 5) => {
+                let (generation, track) = fields(body)?;
+                Self::Keyframe { generation, track }
+            }
+            (DISPLAY, 6) => {
+                let (generation, request) = fields(body)?;
+                Self::ExtendResize {
+                    generation,
+                    request,
+                }
+            }
             (DISPLAY, 7) => {
-                let (origin, picture) = fields(body)?;
-                Self::ExtendArrange { origin, picture }
+                let (generation, origin, picture) = fields(body)?;
+                Self::ExtendArrange {
+                    generation,
+                    origin,
+                    picture,
+                }
             }
             _ => return Err(DecodeError::Control("unknown kind for negotiated feature")),
         };

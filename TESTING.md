@@ -86,6 +86,21 @@ cancellation before reservation and publication after a successful save. On the
 real machines, drag or hold a key across display startup/resize and a large
 folder transfer. Check prompt release, pointer continuity and disconnect recovery.
 
+Session lifecycle tests delay handshakes across replacement and sharing restart,
+replay buffered events after reconnect, and exercise controller edits at equal
+timestamps in every delivery order. Clipboard tests stall a blob, supersede it
+with a remote or local copy, and deliver file completions out of order.
+Viewer tests cover delayed stop, resize, keyframe, window and status updates
+after reopening the same peer. These tests use loopback peers, temporary files
+and simulated notifications without writing the native clipboard.
+
+On the real pair, interrupt a large clipboard file copy with text and then a
+local edit. Reconnect during the transfer and confirm the old files never
+replace the newer clipboard. Reopen the same viewer while video is in flight.
+Check the picture, cursor, resize and stop controls. Change controller policy
+on both devices at once, confirm both show the same choice, and switch back
+to follow-input. Repeat while holding a key and check its release.
+
 ### Live physical-display changes
 
 Display enumeration runs once a second off the sharing loop and updates the arrangement

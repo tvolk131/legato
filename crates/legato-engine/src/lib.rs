@@ -91,11 +91,13 @@ pub enum Status {
     /// Virtual monitor mode: the Mac `id` added the display this machine asked for, at
     /// `bounds` in its coordinates (sent again if it moves).
     Extended {
+        generation: u64,
         id: EndpointId,
         bounds: legato_proto::Rect,
     },
     /// The extra display from `id` went away; `reason` says why if it wasn't asked for.
     ExtendEnded {
+        generation: u64,
         id: EndpointId,
         reason: String,
     },
@@ -182,6 +184,7 @@ impl Engine {
     pub fn send_files(&self, to: EndpointId, paths: Vec<PathBuf>) -> Result<()> {
         self.run_command(run::RunCommand::SendFiles {
             to,
+            session: self.net.session(to),
             paths,
             purpose: legato_proto::FilePurpose::Send,
         })
@@ -200,32 +203,43 @@ impl Engine {
     /// Asks the Mac `to` for an extra display of about `width`×`height` pixels to show
     /// here, at the `[extend]` frame rate and quality. Frames arrive on
     /// [`Engine::viewer_frames`].
-    pub fn extend(&self, to: EndpointId, width: u32, height: u32) -> Result<()> {
+    /// Returns the generation to match against display status updates.
+    pub fn extend(&self, to: EndpointId, width: u32, height: u32) -> Result<u64> {
         let request = self.config().extend.request_for(width, height);
-        self.run_command(run::RunCommand::Extend { to, request })
+        let generation = extend::Viewing::next_generation();
+        self.run_command(run::RunCommand::Extend {
+            to,
+            session: self.net.session(to),
+            request,
+            generation,
+        })?;
+        Ok(generation)
     }
 
-    /// Changes the size of the extra display from `to` (the window it's in was resized).
-    pub fn resize_extend(&self, to: EndpointId, width: u32, height: u32) {
+    /// Changes the size of the requested display (the window it's in was resized).
+    pub fn resize_extend(&self, generation: u64, width: u32, height: u32) {
         let request = self.config().extend.request_for(width, height);
-        let _ = self.run_command(run::RunCommand::ExtendResize { to, request });
+        let _ = self.run_command(run::RunCommand::ExtendResize {
+            generation,
+            request,
+        });
     }
 
     /// Where the extra display is shown on this machine (the window or screen, in native
     /// coordinates), so the Mac can arrange it to match the desk.
-    pub fn set_viewer_area(&self, area: Option<legato_proto::Rect>) {
-        let _ = self.run_command(run::RunCommand::ViewerArea(area));
+    pub fn set_viewer_area(&self, generation: u64, area: Option<legato_proto::Rect>) {
+        let _ = self.run_command(run::RunCommand::ViewerArea(generation, area));
     }
 
-    /// Stops showing the extra display from `to`.
-    pub fn stop_extend(&self, to: EndpointId) {
-        let _ = self.run_command(run::RunCommand::StopExtend { to });
+    /// Stops showing the extra display opened by this request.
+    pub fn stop_extend(&self, generation: u64) {
+        let _ = self.run_command(run::RunCommand::StopExtend { generation });
     }
 
     /// The window the extra display is drawn in (an `HWND` on Windows), so input over it
     /// goes to the Mac. `None` when it closes.
-    pub fn set_viewer_window(&self, window: Option<u64>) {
-        let _ = self.run_command(run::RunCommand::ViewerWindow(window));
+    pub fn set_viewer_window(&self, generation: u64, window: Option<u64>) {
+        let _ = self.run_command(run::RunCommand::ViewerWindow(generation, window));
     }
 
     /// Pictures of the extra display shown here: the latest, or `None` when there's none.
@@ -264,9 +278,18 @@ impl Engine {
 
     /// Compare with the latest committed policy inside the settings transaction, not
     /// the sharing loop's possibly older snapshot.
-    pub(crate) fn apply_control_mode(&self, mode: legato_proto::ControlMode) -> Result<()> {
+    pub(crate) fn apply_control_mode(
+        &self,
+        mode: legato_proto::ControlMode,
+        current: impl FnOnce() -> bool,
+    ) -> Result<()> {
         self.update_config(|c| {
-            if mode.updated_at > c.control.updated_at {
+            // A deterministic order on values also survives relaying through a
+            // third peer. No need to persist a separate origin or bump the clock.
+            if current()
+                && (mode.updated_at, &mode.controller)
+                    > (c.control.updated_at, &c.control.controller)
+            {
                 c.control.controller = mode.controller;
                 c.control.updated_at = mode.updated_at;
             }
@@ -557,7 +580,7 @@ pub fn describe(status: &Status, name_of: impl Fn(&EndpointId) -> String) -> Opt
             },
             name_of(peer),
         ),
-        Status::ExtendEnded { id, reason } if !reason.is_empty() => {
+        Status::ExtendEnded { id, reason, .. } if !reason.is_empty() => {
             format!(
                 "The extra display from \"{}\" closed: {reason}",
                 name_of(id)

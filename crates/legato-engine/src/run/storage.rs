@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use legato_net::{EndpointId, IncomingFile};
+use legato_net::{EndpointId, IncomingFile, Session};
 use legato_proto::ControlMode;
 use tokio::sync::mpsc;
 
@@ -15,7 +15,7 @@ pub(super) enum Work {
     Cancel(EndpointId, u64),
     Disconnected(EndpointId),
     SaveScreens,
-    ApplyMode(ControlMode),
+    ApplyMode(Arc<Session>, ControlMode),
 }
 
 pub(super) struct Storage {
@@ -74,17 +74,30 @@ async fn run(
             Work::Disconnected(peer) => inbox.disconnected(peer),
             Work::Reserve(peer, file) => {
                 if !jobs.is_closed() {
-                    inbox = reserve(inbox, move |inbox| inbox.receive(peer, *file)).await?;
+                    inbox = reserve(inbox, move |inbox| {
+                        if file.session.upgrade().is_some_and(|session| {
+                            if file.header.purpose == legato_proto::FilePurpose::Clipboard {
+                                session.current_copy(file.header.batch)
+                            } else {
+                                session.is_active()
+                            }
+                        }) {
+                            inbox.receive(peer, *file);
+                        }
+                    })
+                    .await?;
                 }
             }
             Work::SaveScreens => {
                 let engine = engine.clone();
                 tokio::task::spawn_blocking(move || engine.save_known_screens()).await?;
             }
-            Work::ApplyMode(mode) => {
+            Work::ApplyMode(session, mode) => {
                 let current = engine.clone();
-                if let Err(error) =
-                    tokio::task::spawn_blocking(move || current.apply_control_mode(mode)).await?
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    current.apply_control_mode(mode, || session.is_active())
+                })
+                .await?
                 {
                     let _ = engine.status.send(Status::Problem(format!(
                         "Couldn't save controller settings: {error:#}"
@@ -104,10 +117,19 @@ async fn reserve(mut inbox: Inbox, job: impl FnOnce(&mut Inbox) + Send + 'static
 }
 
 fn complete(engine: &Engine, inbox: &mut Inbox, (info, result): Completion) {
+    let Some(session) = info.session.upgrade().filter(|s| s.is_active()) else {
+        return; // The disconnect job owns cleanup, even if this batch ID is reused.
+    };
+    if info.header.purpose == legato_proto::FilePurpose::Clipboard
+        && !session.current_copy(info.header.batch)
+    {
+        inbox.cancel(info.from, info.header.batch);
+        return;
+    }
     match result {
         Ok(_) => {
             if let Some(received) = inbox.finished(&info) {
-                let _ = engine.run_command(RunCommand::FilesReceived(received));
+                let _ = engine.run_command(RunCommand::FilesReceived(session, received));
             }
         }
         Err(error) => {
@@ -172,7 +194,7 @@ mod tests {
                 .unwrap();
             assert_eq!(result.is_ok(), batch == 2, "{result:?}");
         }
-        let Some(RunCommand::FilesReceived(received)) =
+        let Some(RunCommand::FilesReceived(_, received)) =
             timeout(Duration::from_secs(5), results.recv())
                 .await
                 .unwrap()
@@ -183,14 +205,98 @@ mod tests {
         let path = root.path().join("received/note.txt");
         assert_eq!(std::fs::read(&path).unwrap(), b"hello");
         assert_eq!(received.paths, [path]);
-        storage.submit(Work::ApplyMode(ControlMode {
-            controller: Some(nodes[0].id().to_string()),
-            updated_at: 123,
-        }));
+        storage.submit(Work::ApplyMode(
+            sender.clone(),
+            ControlMode {
+                controller: Some(nodes[0].id().to_string()),
+                updated_at: 123,
+            },
+        ));
         storage.shutdown().await.unwrap();
         assert_eq!(engine.config().control.updated_at, 123);
         assert!(results.try_recv().is_err());
         drop(sender);
+        for node in nodes {
+            node.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn late_file_completions_cannot_publish_over_a_new_copy_or_across_disconnect() {
+        use legato_net::SessionEvent;
+        use legato_proto::{FileHeader, FilePurpose, blob};
+
+        let root = tempfile::tempdir().unwrap();
+        let (nodes, sender, mut events) = crate::files::receive_tests::connected(root.path()).await;
+        let engine = Engine::start(Some(root.path().join("engine")), "test")
+            .await
+            .unwrap();
+        let (commands, mut results) = mpsc::unbounded_channel();
+        *engine.run_commands.lock().unwrap() = Some(commands);
+        let (mut inbox, mut done) =
+            Inbox::with_roots(root.path().join("save"), root.path().join("cache"));
+        let mut delayed = Vec::new();
+
+        // The save ACK can arrive before the storage worker handles the
+        // completion, and later batches can overtake a large earlier one.
+        for index in [1, 2, 3] {
+            let batch = Session::next_transfer_id();
+            let session = sender.clone();
+            let sending = tokio::spawn(async move {
+                session
+                    .send_file(
+                        FileHeader {
+                            batch,
+                            name: "note.txt".into(),
+                            size: Some(5),
+                            count: 1,
+                            index: 0,
+                            purpose: FilePurpose::Clipboard,
+                        },
+                        &mut &b"hello"[..],
+                    )
+                    .await
+            });
+            let SessionEvent::File { peer, file } = timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!()
+            };
+            inbox.receive(peer, file);
+            let completion = timeout(Duration::from_secs(5), done.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            sending.await.unwrap().unwrap();
+            if index == 2 {
+                complete(&engine, &mut inbox, completion);
+                let RunCommand::FilesReceived(owner, received) = results.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(received.batch, batch);
+                complete(&engine, &mut inbox, delayed.pop().unwrap());
+                assert_eq!(std::fs::read(&received.paths[0]).unwrap(), b"hello");
+                assert!(owner.current_copy(received.batch));
+                sender.send_blob(blob::CLIPBOARD, b"later".to_vec());
+                assert!(matches!(
+                    timeout(Duration::from_secs(5), events.recv())
+                        .await
+                        .unwrap(),
+                    Some(SessionEvent::Blob { .. })
+                ));
+                assert!(
+                    !owner.current_copy(received.batch),
+                    "a queued file list is now stale"
+                );
+            } else {
+                delayed.push(completion);
+            }
+        }
+        nodes[1].stop_sessions();
+        complete(&engine, &mut inbox, delayed.pop().unwrap());
+        assert!(results.try_recv().is_err());
         for node in nodes {
             node.shutdown().await;
         }
