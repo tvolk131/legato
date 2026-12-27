@@ -293,7 +293,9 @@ impl<B: AudioBackend> Router<B> {
         for (&id, link) in &mut self.links {
             match &mut link.phase {
                 Phase::Playing(player) => {
-                    report.levels.insert(Some(id), meter(player));
+                    let (peak, mut stats) = meter(player);
+                    stats.dropped = link.dropped;
+                    report.levels.insert(Some(id), (peak, stats));
                 }
                 Phase::Sending(capture) => {
                     report.levels.insert(

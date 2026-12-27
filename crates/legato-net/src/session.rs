@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use crossbeam_queue::ArrayQueue;
 use iroh::endpoint::{
     ConnectError, ConnectingError, Connection, ConnectionError, PathList, RecvStream, SendStream,
 };
@@ -271,6 +272,48 @@ pub enum PathKind {
     Relay,
 }
 
+/// Cumulative QUIC counters over all paths on this connection.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Traffic {
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+    pub lost_packets: u64,
+}
+
+/// Keep only durations, bounded even if there is no diagnostics reader.
+/// The async stream writer records these, never the native input hook.
+#[derive(Debug)]
+struct InputWrites(ArrayQueue<u32>);
+
+impl InputWrites {
+    fn record(&self, elapsed: Duration) {
+        self.0
+            .force_push(elapsed.as_micros().min(u32::MAX as u128) as u32);
+    }
+
+    fn take_percentiles(&self) -> Option<[u32; 2]> {
+        let mut times: Vec<_> = (0..self.0.len()).filter_map(|_| self.0.pop()).collect();
+        if times.is_empty() {
+            return None;
+        }
+        times.sort_unstable();
+        Some([50, 99].map(|p| times[(times.len() * p).div_ceil(100) - 1]))
+    }
+}
+
+#[test]
+fn input_timings_bound_the_window_and_drain_the_tail() {
+    let writes = InputWrites(ArrayQueue::new(100));
+    writes.record(Duration::from_secs(1));
+    for us in (1..=100).rev() {
+        writes.record(Duration::from_micros(us));
+    }
+    assert_eq!(writes.take_percentiles(), Some([50, 99]));
+    assert_eq!(writes.take_percentiles(), None);
+    writes.record(Duration::from_micros(7));
+    assert_eq!(writes.take_percentiles(), Some([7, 7]));
+}
+
 /// Latest-wins mailbox for outbound blobs of a single tag.
 #[derive(Debug, Default)]
 struct BlobSlot {
@@ -288,7 +331,8 @@ pub struct Session {
     pub features: Negotiated,
     pub(crate) audio: Option<Arc<crate::audio::Inbox>>,
     pub(crate) conn: Connection,
-    control: mpsc::UnboundedSender<Control>,
+    control: mpsc::UnboundedSender<(Control, Option<Instant>)>,
+    input_writes: InputWrites,
     // All readers publish through this connection-local gate. Disconnect closes
     // it before announcing the end. No hub lock or await on the input path.
     events: RwLock<Option<mpsc::UnboundedSender<SessionEvent>>>,
@@ -350,7 +394,18 @@ impl Session {
 
     /// Returns false if this feature is unavailable or the session has ended.
     pub fn send(&self, msg: Control) -> bool {
-        self.is_active() && self.features.supports(msg.feature()) && self.control.send(msg).is_ok()
+        let input = matches!(
+            msg,
+            Control::Enter { .. }
+                | Control::Leave
+                | Control::Key { .. }
+                | Control::Button { .. }
+                | Control::Scroll { .. }
+                | Control::Yield
+        );
+        self.is_active()
+            && self.features.supports(msg.feature())
+            && self.control.send((msg, input.then(Instant::now))).is_ok()
     }
 
     /// Sends an unreliable datagram. Returns false if it couldn't be sent.
@@ -377,6 +432,22 @@ impl Session {
     /// How the connection currently travels, and its round-trip time.
     pub fn path(&self) -> Option<(PathKind, Duration)> {
         selected_path(&self.conn.paths())
+    }
+
+    pub fn traffic(&self) -> Traffic {
+        let stats = self.conn.stats();
+        Traffic {
+            sent_bytes: stats.udp_tx.bytes,
+            received_bytes: stats.udp_rx.bytes,
+            lost_packets: stats.lost_packets,
+        }
+    }
+
+    /// Drain the latest 256 reliable input writes since the previous sample.
+    /// p50/p99 in microseconds from enqueue to local QUIC write completion.
+    /// This measures neither datagrams nor delivery to the other machine.
+    pub fn take_input_write_us(&self) -> Option<[u32; 2]> {
+        self.input_writes.take_percentiles()
     }
 
     pub fn close(&self) {
@@ -1056,6 +1127,7 @@ async fn run(
         features,
         conn: conn.clone(),
         control,
+        input_writes: InputWrites(ArrayQueue::new(256)),
         events: RwLock::new(None),
         active: AtomicBool::new(true),
         clipboard: attempt.clipboard.clone(),
@@ -1164,11 +1236,17 @@ async fn run(
             }
         }
     });
-    tasks.spawn(async move {
-        while let Some(msg) = outgoing.recv().await {
-            send.write_all(&msg.encode(features)?).await?;
+    tasks.spawn({
+        let session = session.clone();
+        async move {
+            while let Some((msg, queued)) = outgoing.recv().await {
+                send.write_all(&msg.encode(features)?).await?;
+                if let Some(queued) = queued {
+                    session.input_writes.record(queued.elapsed());
+                }
+            }
+            Ok(())
         }
-        Ok(())
     });
     let blob_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOBS));
     tasks.spawn({

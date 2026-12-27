@@ -367,6 +367,19 @@ impl Net {
             .cloned()
     }
 
+    /// Release the session lock before sampling any QUIC connection.
+    pub fn active_sessions(&self) -> Vec<Arc<Session>> {
+        let sessions = self.shared.sessions.lock().unwrap();
+        let Some(hub) = sessions.as_ref() else {
+            return Vec::new();
+        };
+        hub.active
+            .values()
+            .filter(|s| s.is_active())
+            .cloned()
+            .collect()
+    }
+
     /// A local copy or a change to clipboard sharing supersedes any incoming
     /// transfer that had already announced itself.
     pub fn invalidate_clipboard(&self) {

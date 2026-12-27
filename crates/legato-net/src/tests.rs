@@ -344,6 +344,9 @@ async fn paired_peers_connect_and_exchange_input() {
     assert_eq!(a_session.peer, b.id());
     assert_eq!(b_session.remote.name, "a");
     assert_eq!(a_session.path().map(|(k, _)| k), Some(PathKind::Direct));
+    assert!(Arc::ptr_eq(&a.active_sessions()[0], &a_session));
+    let before = a_session.traffic();
+    assert_eq!(a_session.take_input_write_us(), None);
 
     // Reliable control messages arrive in order.
     let msgs = [
@@ -379,6 +382,12 @@ async fn paired_peers_connect_and_exchange_input() {
         }
     }
 
+    let [median, tail] = a_session.take_input_write_us().unwrap();
+    assert!(median <= tail);
+    assert!(a_session.traffic().sent_bytes > before.sent_bytes);
+    assert!(b_session.traffic().received_bytes > 0);
+    assert_eq!(b_session.take_input_write_us(), None);
+
     // Datagrams: loopback doesn't lose them, but they may still be reordered.
     let motion = Datagram::Motion {
         visit: 42,
@@ -398,6 +407,7 @@ async fn paired_peers_connect_and_exchange_input() {
 
     // Unpairing drops the session on both sides.
     assert!(a.unpair(&b.id()).unwrap());
+    assert!(a.active_sessions().is_empty());
     for events in [&mut a_events, &mut b_events] {
         match timeout(Duration::from_secs(10), events.recv())
             .await
