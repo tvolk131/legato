@@ -476,3 +476,41 @@ async fn key_mappings_are_added_from_a_key_press_replaced_and_removed() {
     );
     assert_eq!(app.model.config, app.engine.config());
 }
+
+#[tokio::test]
+async fn audio_and_diagnostics_follow_the_main_window_and_finish_work_after_close() {
+    let (_dir, mut app) = app().await;
+    let main = window::Id::unique();
+    app.window = Some(main);
+    let idle = app.subscription().units();
+    let _ = app.update(Message::Tray(tray::Event::OpenAudio));
+    assert_eq!(app.model.page, Page::Audio);
+    assert_eq!(app.subscription().units(), idle + 1);
+    let _ = app.update(Message::Minimized(main, true));
+    assert_eq!(app.subscription().units(), idle);
+    let _ = app.update(Message::Minimized(main, false));
+    assert_eq!(app.subscription().units(), idle + 1);
+
+    // Inspect the tasks without running native enumeration or writing a report.
+    assert_eq!(app.update(Message::AudioPicker(true)).units(), 1);
+    assert!(app.model.audio.refreshing());
+    assert_eq!(app.update(Message::Audio(Command::Refresh)).units(), 0);
+    let _ = app.update(Message::WindowClosed(main));
+    assert_eq!(app.subscription().units(), idle);
+    assert!(!app.model.audio.picker_open);
+    let _ = app.update(Message::AudioComplete(Err("No audio service".into())));
+    assert_eq!(app.model.audio.error.as_deref(), Some("No audio service"));
+    assert!(!app.model.audio.refreshing());
+
+    app.window = Some(main);
+    let _ = app.update(Message::Page(Page::Diagnostics));
+    assert_eq!(app.subscription().units(), idle + 1);
+    let mut stream = std::pin::pin!(diagnostics_stream(&EngineRef(app.engine.clone())));
+    assert_matches!(stream.next().await, Some(Message::DiagnosticsChanged));
+    assert_eq!(app.update(Message::SaveDiagnostics).units(), 1);
+    assert_eq!(app.update(Message::SaveDiagnostics).units(), 0);
+    let _ = app.update(Message::WindowClosed(main));
+    assert_eq!(app.subscription().units(), idle);
+    let _ = app.update(Message::DiagnosticsSaved(Ok("report.json".into())));
+    assert_eq!(app.model.report, Report::Saved("report.json".into()));
+}

@@ -77,6 +77,9 @@ fn model(page: Page) -> Model {
         version: "0.1.0".into(),
         state_dir: r"C:\Users\tommy\AppData\Roaming\tvolk131\Legato\data".into(),
         sharing: true,
+        audio: Default::default(),
+        diagnostics: Default::default(),
+        report: Default::default(),
         paired: vec![Paired {
             device: mac,
             connection: Some(Some((PathKind::Direct, Duration::from_millis(2)))),
@@ -1348,4 +1351,67 @@ fn devices_page_shows_peer_issue_and_live_path_status() {
         let mut ui = simulator(crate::view::root(&m));
         assert!(ui.find("macOS · Connected · 2 ms").is_ok());
     }
+}
+
+mod audio;
+
+#[test]
+fn diagnostics_groups_metrics_and_reports_the_saved_path_or_error() {
+    use crate::model::Report;
+    use legato_engine::diagnostics::Metric;
+
+    let mut m = model(Page::Diagnostics);
+    m.diagnostics.metrics = [
+        ("Connection", "Tommy's MacBook Pro", "Direct · 2 ms"),
+        ("Audio", "Buffer", "36 ms · target 40 ms"),
+        ("Connection", "Sharing", "On"),
+        ("Audio", "Dropped packets", "0"),
+        ("Display", "Decoder", "Hardware"),
+    ]
+    .map(|(section, label, value)| Metric {
+        section: section.into(),
+        label: label.into(),
+        value: value.into(),
+    })
+    .into();
+    let path = r"C:\Users\tommy\AppData\Roaming\Legato\diagnostics\legato-2026-12-26.json";
+    m.report = Report::Saved(path.into());
+    let mut ui = sized_simulator((920.0, 640.0), crate::view::root(&m));
+    snapshot(&mut ui, "diagnostics");
+    assert!(ui.find(format!("Saved to {path}").as_str()).is_ok());
+    let mut y = 0.;
+    for label in [
+        "Connection",
+        "Direct · 2 ms",
+        "On",
+        "Buffer",
+        "Dropped packets",
+        "Decoder",
+    ] {
+        let row = ui.find(label).unwrap().bounds();
+        assert!(row.y > y, "{label} out of order");
+        y = row.y;
+    }
+    ui.click("Save last 30 seconds").unwrap();
+    assert!(
+        ui.into_messages()
+            .any(|msg| matches!(msg, Message::SaveDiagnostics))
+    );
+
+    m.report = Report::Saving;
+    let mut ui = simulator(crate::view::root(&m));
+    ui.click("Saving…").unwrap();
+    assert!(
+        !ui.into_messages()
+            .any(|msg| matches!(msg, Message::SaveDiagnostics))
+    );
+
+    m.report = Report::Failed("Disk full".into());
+    let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
+    assert!(ui.find("Couldn’t save diagnostics. Disk full").is_ok());
+    ui.click("Save last 30 seconds").unwrap();
+    assert!(
+        ui.into_messages()
+            .any(|msg| matches!(msg, Message::SaveDiagnostics))
+    );
 }

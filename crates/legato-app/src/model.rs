@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use legato_engine::Config;
 use legato_engine::config::{Key, KeyMapping, MovingSize, Placement, Quality, Resolution, Target};
+use legato_engine::diagnostics::Dashboard;
 use legato_net::{EndpointId, PathKind};
 use legato_proto::{Os, Screens};
 
@@ -13,7 +14,18 @@ pub enum Page {
     #[default]
     Devices,
     Arrangement,
+    Audio,
     Settings,
+    Diagnostics,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Report {
+    #[default]
+    Idle,
+    Saving,
+    Saved(std::path::PathBuf),
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +71,9 @@ pub struct Model {
     pub version: String,
     pub state_dir: String,
     pub sharing: bool,
+    pub audio: crate::audio::Panel,
+    pub diagnostics: Dashboard,
+    pub report: Report,
     pub paired: Vec<Paired>,
     pub nearby: Vec<Device>,
     /// The dialog stays mounted while closing, so its content is kept here.

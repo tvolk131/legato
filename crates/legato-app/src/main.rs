@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use iced::futures::{SinkExt, Stream};
 use iced::{Size, Subscription, Task, window};
 use iced_m3::{Element, Theme};
+use legato_engine::audio::Command;
 use legato_engine::config::Remap;
 use legato_engine::{Engine, Status};
 use legato_net::{EndpointId, NearbyEvent, PairAttempt, PairOutcome};
 use tokio::sync::broadcast::error::RecvError;
 
+mod audio;
 mod editor;
 mod icons;
 mod keys;
@@ -24,7 +26,7 @@ mod tray;
 mod view;
 mod viewer;
 
-use model::{Device, Model, Page, Paired, Pairing, PairingStage};
+use model::{Device, Model, Page, Paired, Pairing, PairingStage, Report};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -58,6 +60,17 @@ fn after(delay: std::time::Duration) -> impl Future<Output = ()> {
     on_runtime(move || tokio::time::sleep(delay))
 }
 
+/// Native device enumeration and disk I/O must not block either event loop.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    runtime()
+        .spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// A pairing attempt handed between the engine and the UI.
 #[derive(Debug, Clone)]
 pub struct Attempt(Arc<Mutex<Option<PairAttempt>>>);
@@ -68,6 +81,8 @@ pub enum Message {
     OpenWindow,
     WindowOpened(window::Id),
     WindowClosed(window::Id),
+    Minimized(window::Id, bool),
+    CancelDrag(window::Id),
     Tray(tray::Event),
     Quit,
     Page(Page),
@@ -78,6 +93,15 @@ pub enum Message {
     Status(Status),
     ConfigChanged,
     ScreensChanged,
+    AudioPicker(bool),
+    AudioChanged,
+    Audio(Command),
+    AudioComplete(Result<(), String>),
+    Volume(String, u8),
+    VolumeReleased(String),
+    DiagnosticsChanged,
+    SaveDiagnostics,
+    DiagnosticsSaved(Result<std::path::PathBuf, String>),
     Nearby(NearbyEvent),
     /// Open or close the "Add a device" dialog.
     AddDevice(bool),
@@ -176,6 +200,7 @@ struct App {
     engine: Arc<Engine>,
     model: Model,
     window: Option<window::Id>,
+    minimized: bool,
     tray: Option<tray::Tray>,
     attempt: Option<Attempt>,
     next_notice: u64,
@@ -211,6 +236,9 @@ impl App {
             version: VERSION.into(),
             state_dir: engine.dir().display().to_string(),
             sharing: false,
+            audio: audio::Panel::new(engine.audio_updates().borrow().clone()),
+            diagnostics: engine.diagnostics_updates().borrow().clone(),
+            report: Report::Idle,
             paired: Vec::new(),
             nearby: Vec::new(),
             pairing: None,
@@ -238,6 +266,7 @@ impl App {
             engine,
             model,
             window: None,
+            minimized: false,
             tray: None,
             attempt: None,
             next_notice: 0,
@@ -309,6 +338,12 @@ impl App {
         )
     }
 
+    fn show_page(&mut self, page: Page) {
+        self.model.page = page;
+        self.model.audio.drag = None;
+        self.model.audio.picker_open = false;
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ScreensChanged => {
@@ -316,16 +351,26 @@ impl App {
             }
             Message::ConfigChanged => self.model.config = self.engine.config(),
             Message::Init => {
-                match tray::Tray::new(self.model.sharing) {
+                match tray::Tray::new(self.model.sharing, &self.model.audio.state) {
                     Ok(tray) => self.tray = Some(tray),
                     Err(e) => tracing::warn!("no tray icon: {e:#}"),
                 }
-                if !self.model.paired.is_empty() {
-                    return self.start_sharing();
+                let startup = if self.model.paired.is_empty() {
+                    Task::none()
+                } else {
+                    self.start_sharing()
+                };
+                // Populate the native picker once, including on tray-only launches.
+                if self.tray.is_some() {
+                    return Task::batch([startup, self.audio_command(Command::Refresh)]);
                 }
+                return startup;
             }
             Message::OpenWindow => {
                 if let Some(id) = self.window {
+                    if self.minimized {
+                        return window::minimize(id, false).chain(window::gain_focus(id));
+                    }
                     return window::gain_focus(id);
                 }
                 let (id, open) = window::open(window::Settings {
@@ -341,6 +386,9 @@ impl App {
             Message::WindowClosed(id) => {
                 if self.window == Some(id) {
                     self.window = None;
+                    self.minimized = false;
+                    self.model.audio.drag = None;
+                    self.model.audio.picker_open = false;
                     // Stop accepting pairing requests along with the window.
                     self.model.add_device_open = false;
                     // And listening for a key to map.
@@ -352,8 +400,23 @@ impl App {
                     self.model.viewing = None;
                 }
             }
+            Message::Minimized(id, minimized) => {
+                if self.window == Some(id) {
+                    self.minimized = minimized;
+                }
+            }
+            Message::CancelDrag(id) => {
+                if self.window == Some(id) {
+                    self.model.audio.drag = None;
+                }
+            }
             Message::Tray(event) => match event {
                 tray::Event::Open => return self.update(Message::OpenWindow),
+                tray::Event::OpenAudio => {
+                    self.show_page(Page::Audio);
+                    return self.update(Message::OpenWindow);
+                }
+                tray::Event::Audio(command) => return self.audio_command(command),
                 tray::Event::ToggleSharing => {
                     return self.update(Message::ToggleSharing(!self.model.sharing));
                 }
@@ -370,7 +433,41 @@ impl App {
                 )
                 .then(|()| iced::exit());
             }
-            Message::Page(page) => self.model.page = page,
+            Message::Page(page) => self.show_page(page),
+            Message::AudioPicker(open) => {
+                self.model.audio.picker_open = open;
+                if open {
+                    return self.audio_command(Command::Refresh);
+                }
+            }
+            Message::AudioChanged => self.sync_audio(),
+            Message::Audio(command) => return self.audio_command(command),
+            Message::AudioComplete(result) => return self.audio_complete(result),
+            Message::Volume(id, volume) => self.model.audio.drag = Some((id, volume)),
+            Message::VolumeReleased(id) => {
+                if let Some(command) = self.model.audio.release(&id) {
+                    return self.audio_command(command);
+                }
+            }
+            Message::DiagnosticsChanged => {
+                self.model.diagnostics = self.engine.diagnostics_updates().borrow().clone();
+            }
+            Message::SaveDiagnostics => {
+                if self.model.report != Report::Saving {
+                    self.model.report = Report::Saving;
+                    let engine = self.engine.clone();
+                    return Task::perform(
+                        blocking(move || engine.save_diagnostics()),
+                        Message::DiagnosticsSaved,
+                    );
+                }
+            }
+            Message::DiagnosticsSaved(result) => {
+                self.model.report = match result {
+                    Ok(path) => Report::Saved(path),
+                    Err(error) => Report::Failed(error),
+                }
+            }
             Message::ToggleRail => self.model.rail_expanded = !self.model.rail_expanded,
             Message::ToggleSharing(on) => {
                 if on {
@@ -1070,11 +1167,23 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let engine = EngineRef(self.engine.clone());
+        let visible = self.window.is_some() && !self.minimized;
+        let audio_visible = visible && self.model.page == Page::Audio;
         Subscription::batch([
             Subscription::run_with(engine.clone(), status_stream),
             Subscription::run_with(engine.clone(), config_stream),
             Subscription::run_with(engine.clone(), screens_stream),
             Subscription::run_with(engine.clone(), nearby_stream),
+            if audio_visible || self.tray.is_some() {
+                Subscription::run_with((engine.clone(), audio_visible), audio::stream)
+            } else {
+                Subscription::none()
+            },
+            if visible && self.model.page == Page::Diagnostics {
+                Subscription::run_with(engine.clone(), diagnostics_stream)
+            } else {
+                Subscription::none()
+            },
             // Pairing requests are accepted only while Add a device is open.
             if self.model.add_device_open {
                 Subscription::run_with(engine.clone(), pairing_stream)
@@ -1118,6 +1227,26 @@ impl App {
                 Subscription::none()
             },
             window::close_events().map(Message::WindowClosed),
+            // Windows reports zero client area while minimized.
+            window::resize_events()
+                .with(self.window)
+                .filter_map(|(main, (id, size))| {
+                    (main == Some(id)).then_some(Message::Minimized(
+                        id,
+                        size.width == 0.0 || size.height == 0.0,
+                    ))
+                }),
+            if self.model.audio.drag.is_some() {
+                iced::event::listen_with(|event, _, window| match event {
+                    iced::Event::Window(window::Event::Unfocused)
+                    | iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
+                        Some(Message::CancelDrag(window))
+                    }
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
             // Keep FileDropped active for both the main window and the viewer window.
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Window(window::Event::FileDropped(path)) => {
@@ -1177,6 +1306,12 @@ fn config_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
 
 fn screens_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
     watch_stream(engine.0.screen_updates(), |_| Message::ScreensChanged)
+}
+
+fn diagnostics_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
+    watch_stream(engine.0.diagnostics_updates(), |_| {
+        Message::DiagnosticsChanged
+    })
 }
 
 /// Coalesce watch updates while the UI is busy, without holding a read lock while
