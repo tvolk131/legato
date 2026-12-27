@@ -18,7 +18,8 @@ pairings, and settings; they are useful for isolated tests.
 | File | Purpose |
 | --- | --- |
 | `identity.key` | Persistent private device identity; keep it private |
-| `peers.json` | Paired identities and names |
+| `peers.json` | Paired identities, pairing instances and names |
+| `audio.json` | Optional desktop output, source approvals and mix settings when Remember is enabled |
 | `legato.toml` | Arrangement, switching, keys, scrolling, control policy, clipboard and extra-display settings |
 | `screens.json` | Remembered peer display configurations |
 | `legato.lock` | OS file lock held while the engine runs; a leftover file alone is harmless |

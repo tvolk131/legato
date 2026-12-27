@@ -752,6 +752,7 @@ pub(crate) async fn run(
                         let _ = (peer, video);
                     }
                     SessionEvent::Disconnected { peer, reason } => {
+                        if let Some(worker) = audio { worker.disconnected(); }
                         storage.submit(Work::Disconnected(peer));
                         let Some(machine) = ids.remove(&peer) else { continue };
                         if let Some(p) = peers.remove(&machine) {

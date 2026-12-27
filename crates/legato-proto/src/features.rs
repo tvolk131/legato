@@ -13,7 +13,7 @@ pub const LAYOUT: Feature = Feature(2);
 pub const CLIPBOARD: Feature = Feature(3);
 pub const FILES: Feature = Feature(4);
 pub const DISPLAY: Feature = Feature(5);
-/// Only offered to explicitly selected peers for the current sharing run.
+/// Negotiates signaling support only. Audio still needs consent in both directions.
 pub const AUDIO: Feature = Feature(6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ pub const SUPPORTED: &[VersionRange] = &[
     VersionRange::exact(CLIPBOARD, 2),
     VersionRange::v1(FILES),
     VersionRange::exact(DISPLAY, 2),
-    VersionRange::v1(AUDIO),
+    VersionRange::exact(AUDIO, 2),
 ];
 
 /// Restrict the local offer before sending it and when intersecting ranges.

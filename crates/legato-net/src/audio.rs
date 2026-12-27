@@ -2,6 +2,8 @@
 //! unbounded input event channel. Dropping a session discards its queues.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -27,6 +29,9 @@ pub struct Inbox {
     signals: ArrayQueue<Signal>,
     packets: ArrayQueue<Packet>,
     failed: AtomicBool,
+    worker: OnceLock<thread::Thread>,
+    // Coalesce output changes while a native permission dialog is open.
+    output: Mutex<Option<Option<String>>>,
 }
 
 impl Inbox {
@@ -35,14 +40,34 @@ impl Inbox {
             signals: ArrayQueue::new(SIGNALS),
             packets: ArrayQueue::new(PACKETS),
             failed: AtomicBool::new(false),
+            worker: OnceLock::new(),
+            output: Mutex::default(),
         }
     }
 
     pub(crate) fn signal(&self, signal: Signal) {
-        if self.signals.push(signal).is_err() {
+        if let Signal::Output(label) = signal {
+            *self.output.lock().unwrap() = Some(label);
+        } else if self.signals.push(signal).is_err() {
             // Never silently drop a Stop behind other control messages.
             self.failed.store(true, Ordering::Release);
         }
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+
+    /// Register the single consumer before reading any pending controls.
+    pub fn wake_on_signal(&self) {
+        let _ = self.worker.set(thread::current());
+    }
+
+    pub fn take_output(&self) -> Option<Option<String>> {
+        self.output.lock().unwrap().take()
+    }
+
+    pub fn has_signal(&self) -> bool {
+        !self.signals.is_empty()
     }
 
     pub(crate) fn receive(&self, bytes: Bytes) {

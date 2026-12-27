@@ -131,7 +131,7 @@ by endpoint identity using mDNS, DNS/pkarr, and iroh relays, with direct-path
 upgrades where possible. Traffic is end-to-end encrypted.
 
 The session ALPN is `legato/1` and pairing uses `legato/pair/1`. The core wire
-version is 15. Both peers must upgrade together from older versions. The first
+version is 16. Both peers must upgrade together from older versions. The first
 message keeps protocol 13's greeting layout so either side can report a
 mismatch before exchanging feature offers. Use the same application build on
 both machines for hardware validation.
@@ -143,7 +143,8 @@ connection. Input (1) requires version 2. Layout (2) requires version 1.
 If either lacks a shared version, the devices report an incompatibility and
 recommend updating both. Clipboard (3), files (4) and display (5) can be
 omitted independently. Clipboard files require both clipboard and files.
-Audio (6) is optional and offered only to selected peers for that sharing run.
+Desktop apps offer optional audio (6) to paired peers. CLI runs offer it only
+to explicitly selected peers.
 A negotiated feature describes protocol support. Local sharing settings still apply.
 
 Clipboard and display each require feature version 2. A peer offering only
@@ -236,11 +237,14 @@ physical-GPU performance still need hardware checks.
 
 ## Audio transport
 
-Audio v1 requires both peers to include the other in their local audio selection.
-Ordinary input sessions omit this feature. The source offers a nonzero stream ID,
-the output owner accepts it, and the source confirms that capture started.
-Either peer can stop that ID. These messages use reliable feature 6 controls
-with kinds 1 through 4 respectively. The physical endpoint ID stays local.
+Audio v2 separates support for live controls from permission to capture or play.
+The output owner sends an approved source a bounded display name (feature 6,
+kind 5). Sending an empty option withdraws the invitation. Only a source that
+has also selected this peer may offer a nonzero stream ID. The owner opens the
+chosen endpoint and accepts, then the source starts capture and confirms.
+Either peer can stop that ID. Offer, accept, started and stop are reliable
+controls with kinds 1 through 4 respectively. Native device IDs stay local.
+Fresh invitations and stream IDs allow switching on the same input connection.
 
 Each media datagram contains tag `0xa1`, a little-endian `u64` stream ID, a
 wrapping little-endian `u32` sequence number and 1 to 1,000 bytes of Opus
@@ -249,8 +253,9 @@ reserve 4 KiB of the 8 KiB QUIC datagram queue for input. Each connection has
 a separate 12-packet audio inbox, dropping oldest first. Control overflow
 fails the audio route. Audio never goes through the pointer event queue.
 
-The [audio route](audio.md) lives for one explicit sharing run. A dedicated
-thread owns the native handles, encoder, per-source players and output mix.
+The [audio route](audio.md) lasts one sharing run unless the user opts into
+saving it in the desktop app. Saved consent is bound to the local identity and
+the specific pairing of each peer. A dedicated thread owns the native handles, encoder, per-source players and output mix.
 Device callbacks use preallocated, wait-free single-producer/single-consumer
 PCM queues and wake the worker. The output callback sets the mix clock.
 The worker drops stale capture blocks on overflow

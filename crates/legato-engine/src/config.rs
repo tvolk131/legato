@@ -405,18 +405,23 @@ pub fn save(dir: &Path, config: &Config) -> Result<()> {
         "# Legato settings. See `legato layout --help`.\n\n{}",
         toml::to_string_pretty(config)?
     );
+    save_atomic(&path, text.as_bytes())
+}
+
+pub(crate) fn save_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let dir = path.parent().context("missing settings directory")?;
     // Write beside the destination so renaming is an atomic replacement.
     // Windows needs a normal file: fs::rename doesn't clear FILE_ATTRIBUTE_TEMPORARY.
     #[cfg(windows)]
     let mut temporary = tempfile::Builder::new().make_in(dir, |p| std::fs::File::create_new(p))?;
     #[cfg(not(windows))]
     let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-    temporary.write_all(text.as_bytes())?;
+    temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
     let temporary = temporary.into_temp_path();
     // Unlike tempfile::persist's MoveFileExW, std's Windows rename can replace an
     // open destination with FileRenameInfoEx. TempPath cleans up if renaming fails.
-    std::fs::rename(&temporary, &path).with_context(|| format!("writing {}", path.display()))?;
+    std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 

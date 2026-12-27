@@ -115,6 +115,8 @@ struct Sharing {
 
 pub struct Engine {
     net: Net,
+    audio_state: watch::Sender<audio::State>,
+    audio: Arc<audio::Panel>,
     /// Held for the engine's lifetime: only one Legato (app or CLI) per state directory,
     /// since they share an identity.
     _lock: std::fs::File,
@@ -151,8 +153,11 @@ impl Engine {
         let config = config::load(&dir)?;
         let known_screens = load_known_screens(&dir);
         let (status, _) = broadcast::channel(256);
+        let audio_state = watch::Sender::default();
         Ok(Arc::new(Self {
+            audio: audio::Panel::new(&net, audio_state.clone()),
             net,
+            audio_state,
             _lock: lock,
             dir,
             config: watch::Sender::new(config),
@@ -321,12 +326,16 @@ impl Engine {
 
     /// Starts sharing with all paired peers. Does nothing if already sharing.
     pub fn start_sharing(self: &Arc<Self>) -> Result<()> {
-        self.start_sharing_with_audio(None)
+        self.start_run(true, None)
     }
 
-    /// Start a sharing run with optional, explicit audio consent. A new run
-    /// requires a new selection. Ordinary app starts never open audio devices.
+    /// CLI routes are run-scoped and isolated from the desktop arrangement.
+    /// Passing None never enables audio, including with saved app approvals.
     pub fn start_sharing_with_audio(self: &Arc<Self>, route: Option<audio::Route>) -> Result<()> {
+        self.start_run(false, route)
+    }
+
+    fn start_run(self: &Arc<Self>, desktop: bool, route: Option<audio::Route>) -> Result<()> {
         if let Some(route) = &route {
             route.validate(&self.net)?;
         }
@@ -346,9 +355,12 @@ impl Engine {
         let task = tokio::spawn(async move {
             let _run = run.lock_owned().await;
             let _ = engine.status.send(Status::Sharing(true));
-            if let Err(e) = engine.share(stop_rx, route).await {
+            if let Err(e) = engine.share(stop_rx, desktop, route).await {
                 tracing::error!("sharing stopped: {e:#}");
                 let _ = engine.status.send(Status::Error(format!("{e:#}")));
+            }
+            if desktop {
+                engine.audio.stop();
             }
             engine.net.stop_sessions();
             let _ = engine.status.send(Status::Sharing(false));
@@ -378,6 +390,7 @@ impl Engine {
     async fn share(
         self: &Arc<Self>,
         stop: oneshot::Receiver<()>,
+        desktop: bool,
         route: Option<audio::Route>,
     ) -> Result<()> {
         let screens = self.screens.borrow().clone();
@@ -388,10 +401,24 @@ impl Engine {
             os: this_os(),
             screens: screens.clone(),
         };
-        let audio_peers = route.as_ref().map(audio::Route::peers).unwrap_or_default();
-        let worker = route
-            .map(|route| audio::Worker::start(route, self.status.clone()))
-            .transpose()?;
+        // Desktop peers negotiate the ability to change routes on the live
+        // connection. No output name or audio is sent by negotiation.
+        let (audio_peers, worker) = if desktop {
+            (
+                self.net.store().peer_ids(),
+                Some(audio::Worker::desktop(
+                    self.audio.clone(),
+                    self.status.clone(),
+                )?),
+            )
+        } else {
+            (
+                route.as_ref().map(audio::Route::peers).unwrap_or_default(),
+                route
+                    .map(|route| audio::Worker::start(route, self.status.clone()))
+                    .transpose()?,
+            )
+        };
         let events = self.net.start_sessions_with_audio(hello, audio_peers);
         let ctx = Ctx {
             engine: self.clone(),

@@ -1,4 +1,4 @@
-//! One explicit audio role per sharing run. A source can mirror to exactly
+//! One explicit audio role at a time. A source can mirror to exactly
 //! one paired peer. An output owner mixes approved sources on a single device.
 //! Neither role is inferred from input ownership, the viewer, or discovery.
 
@@ -25,6 +25,10 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::Status;
 mod device;
+mod live;
+mod panel;
+pub(crate) use panel::Panel;
+pub use panel::{Command, Source, Speaker, State, Stats};
 #[cfg(test)]
 mod tests;
 use device::{Capture, Playback};
@@ -41,7 +45,7 @@ pub fn outputs() -> Result<Vec<Output>> {
 
 /// A run-scoped selection. Gains are linear in [0, 1]. Native device IDs
 /// are always resolved locally. Local playback stays audible on sources.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Route {
     MirrorTo(EndpointId),
     Output {
@@ -102,7 +106,7 @@ impl Route {
 /// it of new connections. Device startup, permission prompts and encoding
 /// cannot block input dispatch.
 pub(crate) struct Worker {
-    connections: mpsc::SyncSender<Option<Arc<Session>>>,
+    connections: mpsc::SyncSender<Arc<Session>>,
     stopping: Arc<AtomicBool>,
     thread: thread::Thread,
     finished: oneshot::Receiver<()>,
@@ -117,41 +121,32 @@ impl Worker {
         route: Route,
         status: broadcast::Sender<Status>,
     ) -> Result<Self> {
-        let (connections, rx) = mpsc::sync_channel::<Option<Arc<Session>>>(32);
+        let fixed = panel::Selection {
+            route: Some(route),
+            send_gain: 1.,
+            label: "Selected output".into(),
+            ..panel::Selection::default()
+        };
+        Self::launch::<B>(fixed, None, status)
+    }
+
+    pub fn desktop(panel: Arc<Panel>, status: broadcast::Sender<Status>) -> Result<Self> {
+        Self::launch::<Backend>(panel::Selection::default(), Some(panel), status)
+    }
+
+    fn launch<B: AudioBackend + 'static>(
+        fixed: panel::Selection,
+        panel: Option<Arc<Panel>>,
+        status: broadcast::Sender<Status>,
+    ) -> Result<Self> {
+        let (connections, rx) = mpsc::sync_channel(32);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let (done, finished) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("legato-audio".into())
             .spawn(move || {
-                let mut router = Router::<B>::new(route, status);
-                let mut next_check = Instant::now();
-                while !stop.load(Ordering::Acquire) {
-                    // Wait on the channel when idle. Device teardown may itself
-                    // park this thread, consuming a concurrent unpark token.
-                    if router.links.is_empty() {
-                        let Ok(Some(session)) = rx.recv() else { break };
-                        router.connect(session);
-                    }
-                    for session in rx.try_iter().take(32).flatten() {
-                        router.connect(session);
-                    }
-                    let now = Instant::now();
-                    let check = now >= next_check;
-                    if check {
-                        next_check = now + HEALTH_INTERVAL;
-                    }
-                    router.tick(check, &stop);
-                    // Native callbacks and connection changes wake us directly.
-                    // During silence check for a remote stop or lost device too.
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !router.links.is_empty() {
-                        thread::park_timeout(Duration::from_millis(20));
-                    }
-                }
-                drop(router);
+                live::run::<B>(fixed, panel, status, rx, &stop);
                 let _ = done.send(());
             })?;
         Ok(Self {
@@ -163,16 +158,18 @@ impl Worker {
     }
 
     pub fn connected(&self, session: &Arc<Session>) {
-        if self.connections.try_send(Some(session.clone())).is_err() {
+        if self.connections.try_send(session.clone()).is_err() {
             tracing::warn!("audio worker could not accept connection");
         }
         self.thread.unpark();
     }
 
+    pub fn disconnected(&self) {
+        self.thread.unpark();
+    }
+
     pub fn request_stop(&self) {
         self.stopping.store(true, Ordering::Release);
-        // If the queue is full, recv() already has something to wake it.
-        let _ = self.connections.try_send(None);
         self.thread.unpark();
     }
 
@@ -239,10 +236,10 @@ struct OutputDevice<B: AudioBackend> {
 }
 
 impl<B: AudioBackend> OutputDevice<B> {
-    fn open(id: &str, local_gain: Option<f32>, stop: &AtomicBool) -> Result<Self> {
+    fn open(id: &str, local_gain: Option<f32>, stopping: impl Fn() -> bool) -> Result<Self> {
         let playback = Playback::start(id).context("opening the selected audio output")?;
         let local = if let Some(gain) = local_gain {
-            ensure!(!stop.load(Ordering::Acquire), "audio cancelled");
+            ensure!(!stopping(), "audio cancelled");
             Some(Local {
                 capture: Capture::start().context("mirroring local apps")?,
                 player: Playout::new()?,
@@ -293,6 +290,9 @@ struct Router<B: AudioBackend> {
     status: broadcast::Sender<Status>,
     links: HashMap<EndpointId, Link<B>>,
     output: Option<OutputDevice<B>>,
+    error: Option<String>,
+    failed: bool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl<B: AudioBackend> Router<B> {
@@ -302,6 +302,9 @@ impl<B: AudioBackend> Router<B> {
             status,
             links: HashMap::new(),
             output: None,
+            error: None,
+            failed: false,
+            cancelled: Arc::default(),
         }
     }
 
@@ -361,7 +364,8 @@ impl<B: AudioBackend> Router<B> {
         let before = self.links.len();
         let mut removed_audio = false;
         self.links.retain(|peer, link| {
-            let keep = match link.pump(&self.route, &mut self.output, check, stop) {
+            let keep = match link.pump(&self.route, &mut self.output, check, stop, &self.cancelled)
+            {
                 Ok(true) => true,
                 Ok(false) => {
                     tracing::info!(peer = %peer.fmt_short(), "audio stopped");
@@ -369,10 +373,10 @@ impl<B: AudioBackend> Router<B> {
                 }
                 Err(error) => {
                     if !stop.load(Ordering::Acquire) {
-                        let _ = self.status.send(Status::Problem(format!(
-                            "Audio stopped for {}. {error:#}",
-                            link.session.remote.name
-                        )));
+                        let message =
+                            format!("Audio stopped for {}. {error:#}", link.session.remote.name);
+                        self.error = Some(message.clone());
+                        let _ = self.status.send(Status::Problem(message));
                     }
                     false
                 }
@@ -388,9 +392,10 @@ impl<B: AudioBackend> Router<B> {
         {
             self.output = None;
             self.links.clear();
-            let _ = self
-                .status
-                .send(Status::Problem(format!("Audio output stopped. {error:#}")));
+            self.failed = true;
+            let message = format!("Audio output stopped. {error:#}");
+            self.error = Some(message.clone());
+            let _ = self.status.send(Status::Problem(message));
         }
     }
 }
@@ -406,10 +411,17 @@ impl<B: AudioBackend> Link<B> {
         output: &mut Option<OutputDevice<B>>,
         check: bool,
         stop: &AtomicBool,
+        cancelled: &AtomicBool,
     ) -> Result<bool> {
+        let stopping = || stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire);
         let session = &self.session;
         if session.is_closed() || stop.load(Ordering::Acquire) {
             return Ok(false);
+        }
+        // An edit may race a callback wake. Reconcile it on the next
+        // iteration before doing more work on this link.
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(true);
         }
         let inbox = session.audio().context("audio was not negotiated")?;
         // Drain queued revocations before opening a device. In particular,
@@ -453,7 +465,7 @@ impl<B: AudioBackend> Link<B> {
             }
         }
         if let Some(id) = pending {
-            if stop.load(Ordering::Acquire) || session.is_closed() {
+            if stopping() || session.is_closed() {
                 return Ok(false);
             }
             match route {
@@ -463,9 +475,9 @@ impl<B: AudioBackend> Link<B> {
                     ..
                 } => {
                     if output.is_none() {
-                        *output = Some(OutputDevice::open(device_id, *local_gain, stop)?);
+                        *output = Some(OutputDevice::open(device_id, *local_gain, stopping)?);
                     }
-                    if stop.load(Ordering::Acquire)
+                    if stopping()
                         || session.is_closed()
                         || Instant::now() >= self.deadline
                         || !session.send(Control::Audio(Signal::Accept(id)))
@@ -477,7 +489,7 @@ impl<B: AudioBackend> Link<B> {
                 }
                 Route::MirrorTo(_) => {
                     let capture = Capture::start().context("opening system playback capture")?;
-                    if stop.load(Ordering::Acquire)
+                    if stopping()
                         || session.is_closed()
                         || Instant::now() >= self.deadline
                         || !session.send(Control::Audio(Signal::Started(id)))
@@ -498,10 +510,9 @@ impl<B: AudioBackend> Link<B> {
                     capture.check()?;
                 }
                 let stream = self.id.context("missing audio stream ID")?;
+                capture.gain = self.gain;
                 capture.drain(|seq, packet| {
-                    if !stop.load(Ordering::Acquire)
-                        && !session.send_audio(Header { stream, seq }, packet)?
-                    {
+                    if !stopping() && !session.send_audio(Header { stream, seq }, packet)? {
                         self.dropped += 1;
                     }
                     Ok(())

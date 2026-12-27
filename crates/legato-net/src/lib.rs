@@ -340,7 +340,7 @@ impl Net {
         self.start_sessions_with_audio(hello, HashSet::new())
     }
 
-    /// Advertise the optional audio feature only to the explicitly selected
+    /// Advertise optional audio signaling support only to the selected
     /// peers. Negotiation alone never opens capture or playback.
     pub fn start_sessions_with_audio(
         &self,
