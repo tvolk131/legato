@@ -1,7 +1,7 @@
 # Mirror playback to one computer
 
-Use matching development builds on every participating computer. Audio is
-opt-in in the CLI. The desktop apps and a plain `legato run` leave it off.
+Use the same build of 0.4.0-alpha.1 or later on every participating computer.
+Audio is opt-in in the CLI. The desktop apps and a plain `legato run` leave it off.
 Audio works without opening a virtual display. The CLI also runs normal input,
 clipboard and file sharing, with their usual settings and permissions.
 
