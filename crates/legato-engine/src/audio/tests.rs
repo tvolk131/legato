@@ -366,3 +366,183 @@ async fn stale_acceptance_and_a_missing_output_cannot_start_capture() -> Result<
     assert!(!p.outgoing.is_closed());
     Ok(())
 }
+
+struct Activation {
+    entered: oneshot::Sender<()>,
+    resume: mpsc::Receiver<()>,
+    released: oneshot::Sender<()>,
+}
+static ACTIVATION: std::sync::Mutex<Option<Activation>> = std::sync::Mutex::new(None);
+
+struct Delayed(Option<oneshot::Sender<()>>);
+
+impl Drop for Delayed {
+    fn drop(&mut self) {
+        let _ = self.0.take().unwrap().send(());
+    }
+}
+
+impl AudioStream for Delayed {
+    fn check(&self) -> Result<()> {
+        panic!("cancelled stream should be dropped immediately")
+    }
+}
+
+impl AudioBackend for Delayed {
+    type Capture = Self;
+    type Playback = Closed;
+
+    fn outputs() -> Result<Vec<Output>> {
+        unreachable!()
+    }
+
+    fn play(_: &str, _: impl FnMut(&mut [Frame], u32) + Send + 'static) -> Result<Closed> {
+        unreachable!()
+    }
+
+    fn capture(
+        _: CaptureMode,
+        mut receive: impl FnMut(&[Frame], u32) + Send + 'static,
+    ) -> Result<Self> {
+        let gate = ACTIVATION.lock().unwrap().take().unwrap();
+        gate.entered.send(()).unwrap();
+        gate.resume.recv_timeout(Duration::from_secs(10))?;
+        receive(&[[0.5; 2]; 480], 48_000);
+        Ok(Self(Some(gate.released)))
+    }
+}
+
+#[tokio::test]
+async fn stopping_does_not_wait_for_a_permission_prompt_or_publish_late_audio() -> Result<()> {
+    let (_dir, sink, [p]) = network().await?;
+    let (entered, opening) = oneshot::channel();
+    let (resume, wait) = mpsc::channel();
+    let (released, dropped) = oneshot::channel();
+    *ACTIVATION.lock().unwrap() = Some(Activation {
+        entered,
+        resume: wait,
+        released,
+    });
+    let (status, _) = broadcast::channel(8);
+    let source = Worker::spawn::<Delayed>(Route::MirrorTo(sink.id()), status)?;
+    source.connected(&p.outgoing);
+    let inbox = p.incoming.audio().unwrap();
+    let next = || async {
+        loop {
+            if let Some(signal) = inbox.next_signal().unwrap() {
+                return signal;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let limit = Duration::from_secs(3);
+    let Signal::Offer(id) = timeout(limit, next()).await? else {
+        panic!("expected an offer")
+    };
+    assert!(p.incoming.send(Control::Audio(Signal::Accept(id))));
+    timeout(limit, opening).await??;
+    timeout(limit, source.shutdown()).await??;
+    // Leave the network connected to test the worker's own cancellation guard.
+    resume.send(())?;
+    timeout(limit, dropped).await??;
+    assert_eq!(timeout(limit, next()).await?, Signal::Stop(id));
+    assert!(inbox.next_packet().is_none());
+    p.source.shutdown().await;
+    sink.shutdown().await;
+    Ok(())
+}
+
+type Render = Box<dyn FnMut(&mut [Frame], u32) + Send>;
+struct Manual(Render);
+
+impl AudioStream for Manual {
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl AudioBackend for Manual {
+    type Capture = Self;
+    type Playback = Self;
+
+    fn outputs() -> Result<Vec<Output>> {
+        unreachable!()
+    }
+
+    fn capture(
+        _: CaptureMode,
+        mut receive: impl FnMut(&[Frame], u32) + Send + 'static,
+    ) -> Result<Self> {
+        Ok(Self(Box::new(move |frames, rate| receive(frames, rate))))
+    }
+
+    fn play(_: &str, mut render: impl FnMut(&mut [Frame], u32) + Send + 'static) -> Result<Self> {
+        render(&mut [[0.; 2]; 128], 48_000);
+        Ok(Self(Box::new(render)))
+    }
+}
+
+#[test]
+fn capture_overrun_discards_the_backlog_and_recovers_on_fresh_samples() -> Result<()> {
+    let mut capture = Capture::<Manual>::start()?;
+    let mut packet = [[0.25; 2]; 480];
+    for _ in 0..100 {
+        (capture.handle_mut().0)(&mut packet, 48_000);
+    }
+    capture.drain(|_, _| panic!("stale audio survived an overrun"))?;
+    (capture.handle_mut().0)(&mut packet, 48_000);
+    let mut seqs = Vec::new();
+    capture.drain(|seq, _| {
+        seqs.push(seq);
+        Ok(())
+    })?;
+    assert_eq!(seqs, [1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silent_peer_timing_out_keeps_the_other_sources_queued_samples() -> Result<()> {
+    let (_dir, sink, [a, b]) = network().await?;
+    let (status, _) = broadcast::channel(8);
+    let mut router = Router::<Manual>::new(
+        Route::Output {
+            id: "speaker".into(),
+            sources: HashMap::from([(a.source.id(), 1.), (b.source.id(), 1.)]),
+            local_gain: None,
+        },
+        status,
+    );
+    router.connect(a.incoming);
+    router.connect(b.incoming);
+    router.links.get_mut(&a.source.id()).unwrap().phase = Phase::Playing(Box::new(Playout::new()?));
+    router.links.get_mut(&b.source.id()).unwrap().deadline = Instant::now();
+    let stop = AtomicBool::new(false);
+    let mut output = OutputDevice::<Manual>::open("speaker", None, &stop)?;
+    // A recognisable block already mixed for A. No codec timing or sleeps.
+    output.playback.fill(|frames, _| {
+        frames.fill([0.25, -0.25]);
+        Ok(())
+    })?;
+    router.output = Some(output);
+    router.tick(false, &stop);
+    assert_eq!(router.links.len(), 1);
+    let playback = &mut router.output.as_mut().unwrap().playback;
+    let mut frames = [[0.; 2]; 128];
+    (playback.handle_mut().0)(&mut frames, 48_000);
+    assert_eq!(frames, [[0.25, -0.25]; 128]);
+    playback.clear();
+    let mut silence = [[0.; 2]; 128];
+    (playback.handle_mut().0)(&mut silence, 48_000);
+    assert_eq!(silence, [[0.; 2]; 128]);
+    playback.fill(|frames, _| {
+        frames.fill([0.1; 2]);
+        Ok(())
+    })?;
+    (playback.handle_mut().0)(&mut frames, 48_000);
+    assert_eq!(frames, [[0.1; 2]; 128]);
+    drop(router);
+    a.source.shutdown().await;
+    b.source.shutdown().await;
+    sink.shutdown().await;
+    Ok(())
+}

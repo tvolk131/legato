@@ -6,6 +6,9 @@ use anyhow::{Context, Result, ensure};
 use legato_engine::audio::{Route, outputs};
 use legato_net::Net;
 
+#[cfg(windows)]
+const OUTPUT_NOTICE: &str = "Windows also lists virtual outputs. Choose the physical speaker or headphones directly to avoid forwarding sound to other devices.";
+
 #[derive(clap::Args)]
 pub(super) struct Options {
     /// Mirror all other apps' playback to this paired computer. Local playback continues.
@@ -30,6 +33,8 @@ pub(super) struct Options {
 pub(super) fn list() -> Result<()> {
     let available = outputs()?;
     ensure!(!available.is_empty(), "no active audio outputs");
+    #[cfg(windows)]
+    eprintln!("{OUTPUT_NOTICE}");
     for output in available {
         let role = if output.is_default { " (default)" } else { "" };
         println!("{}{role}\n  {}", output.name, output.id);
@@ -74,6 +79,8 @@ impl Options {
             .into_iter()
             .find(|device| device.id == id)
             .context("selected audio output is unavailable. Check `legato audio-outputs`")?;
+        #[cfg(windows)]
+        tracing::warn!("Selected {}. {OUTPUT_NOTICE}", output.name);
         let mut sources = HashMap::new();
         for value in self.audio_from {
             let (name, gain) = source(&value)?;

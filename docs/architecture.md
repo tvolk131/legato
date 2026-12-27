@@ -251,9 +251,13 @@ fails the audio route. Audio never goes through the pointer event queue.
 
 The [audio route](audio.md) lives for one explicit sharing run. A dedicated
 thread owns the native handles, encoder, per-source players and output mix.
-Device callbacks use preallocated PCM queues and wake the worker. The output
-callback sets the mix clock. The worker drops old capture blocks on overflow
+Device callbacks use preallocated, wait-free single-producer/single-consumer
+PCM queues and wake the worker. The output callback sets the mix clock.
+The worker drops stale capture blocks on overflow
 and refills playback based on current demand. It closes the selected output
-when the last source leaves. Disconnecting a source clears queued samples
-from the previous mix. A new connection needs a fresh offer and acceptance.
+when the last source leaves. Removing an audible contributor invalidates queued
+samples from the previous mix. A new connection needs a fresh offer and acceptance.
+Stopping revokes the run immediately. If native startup or teardown blocks for
+more than 500 ms, the worker retains its own handles until the OS returns.
+An activation that finishes after cancellation cannot start sending audio.
 See the [codec and jitter buffer](audio-streaming.md) for timing details.

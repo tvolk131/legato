@@ -10,6 +10,11 @@ anything else other apps play, across outputs. Legato excludes its own
 playback, never opens the microphone and never changes the system default.
 It leaves the original sound audible. Protected content may be silent.
 
+Choose the speaker or headphones directly. Legato opens one exact output ID.
+macOS excludes devices identified as virtual, aggregate or multi-output.
+Windows can also list virtual endpoints. Their drivers can forward audio to
+several destinations, so check the selected device before sharing.
+
 ## Windows to a Mac
 
 Pair first, quit both tray apps completely, and use `legato devices` to find

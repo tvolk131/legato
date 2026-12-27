@@ -21,7 +21,7 @@ use legato_audio::win::Backend;
 use legato_net::{EndpointId, Session};
 use legato_proto::Control;
 use legato_proto::audio::{Header, Signal};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::Status;
 mod device;
@@ -33,6 +33,7 @@ const _: () =
     assert!(legato_audio::stream::MAX_PACKET_BYTES <= legato_proto::audio::MAX_PACKET_BYTES);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(250);
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub fn outputs() -> Result<Vec<Output>> {
     Backend::outputs()
@@ -103,7 +104,8 @@ impl Route {
 pub(crate) struct Worker {
     connections: mpsc::SyncSender<Option<Arc<Session>>>,
     stopping: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: thread::Thread,
+    finished: oneshot::Receiver<()>,
 }
 
 impl Worker {
@@ -118,6 +120,7 @@ impl Worker {
         let (connections, rx) = mpsc::sync_channel::<Option<Arc<Session>>>(32);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
+        let (done, finished) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("legato-audio".into())
             .spawn(move || {
@@ -148,11 +151,14 @@ impl Worker {
                         thread::park_timeout(Duration::from_millis(20));
                     }
                 }
+                drop(router);
+                let _ = done.send(());
             })?;
         Ok(Self {
             connections,
             stopping,
-            thread: Some(thread),
+            thread: thread.thread().clone(),
+            finished,
         })
     }
 
@@ -160,26 +166,23 @@ impl Worker {
         if self.connections.try_send(Some(session.clone())).is_err() {
             tracing::warn!("audio worker could not accept connection");
         }
-        if let Some(worker) = &self.thread {
-            worker.thread().unpark();
-        }
+        self.thread.unpark();
     }
 
     pub fn request_stop(&self) {
         self.stopping.store(true, Ordering::Release);
         // If the queue is full, recv() already has something to wake it.
         let _ = self.connections.try_send(None);
-        if let Some(worker) = &self.thread {
-            worker.thread().unpark();
-        }
+        self.thread.unpark();
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
         self.request_stop();
-        if let Some(worker) = self.thread.take() {
-            tokio::task::spawn_blocking(move || worker.join())
-                .await?
-                .map_err(|_| anyhow::anyhow!("audio worker panicked"))?;
+        // A system permission prompt can outlive the sharing run. Never
+        // leave a blocking join behind on the runtime's shutdown path.
+        match tokio::time::timeout(STOP_TIMEOUT, &mut self.finished).await {
+            Ok(result) => result.context("audio worker panicked")?,
+            Err(_) => tracing::warn!("audio worker is still in a native call after cancellation"),
         }
         Ok(())
     }
@@ -236,9 +239,10 @@ struct OutputDevice<B: AudioBackend> {
 }
 
 impl<B: AudioBackend> OutputDevice<B> {
-    fn open(id: &str, local_gain: Option<f32>) -> Result<Self> {
+    fn open(id: &str, local_gain: Option<f32>, stop: &AtomicBool) -> Result<Self> {
         let playback = Playback::start(id).context("opening the selected audio output")?;
         let local = if let Some(gain) = local_gain {
+            ensure!(!stop.load(Ordering::Acquire), "audio cancelled");
             Some(Local {
                 capture: Capture::start().context("mirroring local apps")?,
                 player: Playout::new()?,
@@ -306,8 +310,8 @@ impl<B: AudioBackend> Router<B> {
         if !self.route.allows(peer) || session.is_closed() {
             return;
         }
-        if self.links.remove(&peer).is_some() {
-            self.clear_mix();
+        if let Some(old) = self.links.remove(&peer) {
+            self.update_mix(old.contributed());
         }
         if session.audio().is_none() {
             let _ = self.status.send(Status::Problem(format!(
@@ -341,38 +345,43 @@ impl<B: AudioBackend> Router<B> {
         );
     }
 
-    fn clear_mix(&mut self) {
+    fn update_mix(&mut self, removed_audio: bool) {
         if !self
             .links
             .values()
             .any(|link| matches!(link.phase, Phase::Playing(_) | Phase::Accepted))
         {
             self.output = None;
-        } else if let Some(device) = &self.output {
+        } else if removed_audio && let Some(device) = &self.output {
             device.playback.clear();
         }
     }
 
     fn tick(&mut self, check: bool, stop: &AtomicBool) {
         let before = self.links.len();
+        let mut removed_audio = false;
         self.links.retain(|peer, link| {
-            match link.pump(&self.route, &mut self.output, check, stop) {
+            let keep = match link.pump(&self.route, &mut self.output, check, stop) {
                 Ok(true) => true,
                 Ok(false) => {
                     tracing::info!(peer = %peer.fmt_short(), "audio stopped");
                     false
                 }
                 Err(error) => {
-                    let _ = self.status.send(Status::Problem(format!(
-                        "Audio stopped for {}. {error:#}",
-                        link.session.remote.name
-                    )));
+                    if !stop.load(Ordering::Acquire) {
+                        let _ = self.status.send(Status::Problem(format!(
+                            "Audio stopped for {}. {error:#}",
+                            link.session.remote.name
+                        )));
+                    }
                     false
                 }
-            }
+            };
+            removed_audio |= !keep && link.contributed();
+            keep
         });
         if before != self.links.len() {
-            self.clear_mix();
+            self.update_mix(removed_audio);
         }
         if let Some(device) = &mut self.output
             && let Err(error) = device.fill(check, &mut self.links)
@@ -387,6 +396,10 @@ impl<B: AudioBackend> Router<B> {
 }
 
 impl<B: AudioBackend> Link<B> {
+    fn contributed(&self) -> bool {
+        self.gain > 0.0 && matches!(&self.phase, Phase::Playing(p) if p.stats().decoded > 0)
+    }
+
     fn pump(
         &mut self,
         route: &Route,
@@ -450,10 +463,11 @@ impl<B: AudioBackend> Link<B> {
                     ..
                 } => {
                     if output.is_none() {
-                        *output = Some(OutputDevice::open(device_id, *local_gain)?);
+                        *output = Some(OutputDevice::open(device_id, *local_gain, stop)?);
                     }
                     if stop.load(Ordering::Acquire)
                         || session.is_closed()
+                        || Instant::now() >= self.deadline
                         || !session.send(Control::Audio(Signal::Accept(id)))
                     {
                         return Ok(false);
@@ -465,6 +479,7 @@ impl<B: AudioBackend> Link<B> {
                     let capture = Capture::start().context("opening system playback capture")?;
                     if stop.load(Ordering::Acquire)
                         || session.is_closed()
+                        || Instant::now() >= self.deadline
                         || !session.send(Control::Audio(Signal::Started(id)))
                     {
                         return Ok(false);
