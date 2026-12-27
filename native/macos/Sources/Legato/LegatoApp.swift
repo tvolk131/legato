@@ -88,15 +88,54 @@ let launchedHidden = CommandLine.arguments.contains("--hidden")
         Settings { SettingsView(model: model) }
 
         MenuBarExtra {
-            Button("Open Legato") { model.showMainWindow() }
-            Toggle("Sharing", isOn: Binding(get: { model.state.sharing }, set: { model.setSharing($0) }))
-                .disabled(!model.state.ready)
-            SettingsLink()
-            Divider()
-            Button("Quit Legato") { NSApp.terminate(nil) }.keyboardShortcut("q")
+            QuickControls(model: model)
+                .background(WindowVisibility { model.menuVisible = $0 })
         } label: {
             WindowOpener(model: model)
         }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+struct QuickControls: View {
+    var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Button("Open Legato") { dismiss(); model.showMainWindow() }
+                Spacer()
+                Toggle("Sharing", isOn: Binding(get: { model.state.sharing }, set: { model.setSharing($0) }))
+                    .toggleStyle(.switch).disabled(!model.state.ready)
+            }
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    OutputPicker(model: model)
+                    if model.audio?.needsApproval == true {
+                        Text("Open Manage Audio to approve a paired computer first.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: 320)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Manage Audio…") {
+                    dismiss()
+                    model.page = .audio
+                    model.showMainWindow()
+                }
+                Spacer()
+                SettingsLink { Image(systemName: "gearshape") }.help("Settings")
+                    .accessibilityLabel("Settings")
+                Button("Quit Legato") { NSApp.terminate(nil) }.keyboardShortcut("q")
+            }
+        }
+        .padding(16).frame(width: 350)
     }
 }
 

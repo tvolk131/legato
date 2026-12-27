@@ -41,6 +41,50 @@ import Testing
         try assertSnapshot("arrangement-unplaced-dark", view: ArrangementView(model: model), size: CGSize(width: 490, height: 500), dark: true)
     }
 
+    @Test func testAudioPanels() throws {
+        let model = fixture()
+        let audio = try panelFixture("audio", AudioPanel.self)
+        #expect(audio.output?.name == "MacBook Pro · Studio Headphones")
+        #expect(audio.outputs.last?.available == false)
+        #expect(audio.sources.first?.level == 48)
+        #expect(!audio.needsApproval && audio.remember)
+        model.audio = audio
+        try assertSnapshot("audio", view: AudioView(model: model), size: CGSize(width: 680, height: 670))
+
+        let pending = AudioPanel(selected: audio.selected, outputs: audio.outputs,
+                                 sources: Array(audio.sources.dropFirst()), remember: false,
+                                 status: "Waiting for a source.")
+        #expect(pending.needsApproval)
+        model.audio = pending
+        try assertSnapshot("audio-approval-dark", view: AudioView(model: model), size: CGSize(width: 440, height: 660), dark: true)
+
+        let sender = AudioPanel.Source(id: "this-mac", name: "MacBook Pro", local: true, selectable: false,
+                                       enabled: true, volume: 65, muted: true, level: 0, active: true)
+        let longOutput = AudioPanel.Speaker(id: "peer:pc", name: "Windows PC · Studio monitors (High Definition Audio)",
+                                            remote: true, available: true)
+        let remote = AudioPanel(selected: longOutput.id, outputs: [audio.outputs[0], longOutput, audio.outputs[3]],
+                                sources: [sender], remember: false, status: "Mirroring to Windows PC.")
+        #expect(!remote.needsApproval && remote.output?.remote == true)
+        model.audio = remote
+        try assertSnapshot("audio-quick", view: QuickControls(model: model), size: CGSize(width: 350, height: 380))
+    }
+
+    @Test func testDiagnosticsPanel() throws {
+        let model = fixture()
+        let dashboard = try panelFixture("diagnostics", Dashboard.self)
+        #expect(dashboard.groups.map(\.id) == ["Connection 1", "Playback 1", "Display"])
+        #expect(dashboard.groups.first?.metrics.map(\.label) == ["Path", "Round trip"])
+        model.diagnostics = dashboard
+        model.savedDiagnostics = "/Users/me/Downloads/Legato-diagnostics-a3Yz12.json"
+        try assertSnapshot("diagnostics", view: DiagnosticsView(model: model), size: CGSize(width: 610, height: 560))
+    }
+
+    private func panelFixture<T: Decodable>(_ name: String, _ type: T.Type) throws -> T {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/\(name).json")
+        return try JSONDecoder().decode(type, from: Data(contentsOf: url))
+    }
+
     @Test func testPairingAndDiscovery() throws {
         let model = fixture()
         model.state.pairing = Pairing(id: "pc", name: "Windows PC", code: "042916", incoming: true, stage: .confirm)

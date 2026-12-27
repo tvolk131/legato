@@ -231,9 +231,14 @@ fn snapshot_fixture_matches_the_swift_contract() {
             ],
         },
     };
-    let json = serde_json::to_string_pretty(&snapshot).unwrap() + "\n";
+    contract_fixture("snapshot", &snapshot);
+}
+
+fn contract_fixture(name: &str, value: &impl Serialize) {
+    let json = serde_json::to_string_pretty(value).unwrap() + "\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../native/macos/Tests/LegatoTests/Fixtures/snapshot.json");
+        .join("../../native/macos/Tests/LegatoTests/Fixtures")
+        .join(format!("{name}.json"));
     if std::env::var_os("LEGATO_UPDATE_FIXTURES").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &json).unwrap();
@@ -243,6 +248,125 @@ fn snapshot_fixture_matches_the_swift_contract() {
         saved, json,
         "the Swift fixture is out of date; regenerate it (see this test's docs)"
     );
+}
+
+#[test]
+fn panel_fixtures_match_the_swift_contract() {
+    use legato_engine::diagnostics::Metric;
+
+    let speaker = |id: &str, name: &str, remote, available| audio::Speaker {
+        id: id.into(),
+        name: name.into(),
+        remote,
+        available,
+    };
+    let audio = audio::State {
+        selected: Some("uid:USB 1".into()),
+        outputs: vec![
+            speaker("uid:USB 1", "MacBook Pro · Studio Headphones", false, true),
+            speaker("uid:builtin", "MacBook Pro · Speakers", false, true),
+            speaker("peer:pc", "Windows PC · Desktop Speakers", true, true),
+            speaker("peer:laptop", "Travel laptop", true, false),
+        ],
+        sources: vec![
+            audio::Source {
+                id: "pc".into(),
+                name: "Windows PC".into(),
+                selectable: true,
+                enabled: true,
+                active: true,
+                volume: 75,
+                level: 48,
+                ..Default::default()
+            },
+            audio::Source {
+                id: "laptop".into(),
+                name: "Travel laptop".into(),
+                selectable: true,
+                volume: 100,
+                ..Default::default()
+            },
+            audio::Source {
+                id: "this-mac".into(),
+                name: "MacBook Pro".into(),
+                local: true,
+                selectable: true,
+                volume: 100,
+                ..Default::default()
+            },
+        ],
+        remember: true,
+        status: "Playing audio from Windows PC.".into(),
+    };
+    contract_fixture("audio", &audio);
+
+    let metric = |section: &str, label: &str, value: &str| Metric {
+        section: section.into(),
+        label: label.into(),
+        value: value.into(),
+    };
+    let dashboard = Dashboard {
+        metrics: vec![
+            metric("Connection 1", "Path", "Direct"),
+            metric("Playback 1", "Buffer / target", "30 / 40 ms"),
+            metric("Playback 1", "Clock correction", "+120 ppm"),
+            metric("Connection 1", "Round trip", "2.00 ms"),
+            metric("Playback 1", "Late / dropped", "1 / 0"),
+            metric("Display", "Stream", "3840×2160 · 59.8 fps"),
+        ],
+    };
+    contract_fixture("diagnostics", &dashboard);
+}
+
+#[tokio::test]
+async fn panel_watch_announces_initial_and_latest_values_and_unsubscribes() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let limit = Duration::from_secs(3);
+    let (tx, rx) = watch::channel(1);
+    let (wake, mut signals) = tokio::sync::mpsc::unbounded_channel();
+    let panel = PanelWatch::new(rx, move || {
+        let _ = wake.send(());
+    });
+    assert_eq!(timeout(limit, signals.recv()).await.unwrap(), Some(()));
+    assert_eq!(panel.snapshot(), 1);
+    for i in 2..=100 {
+        tx.send(i).unwrap();
+    }
+    assert_eq!(timeout(limit, signals.recv()).await.unwrap(), Some(()));
+    assert!(signals.try_recv().is_err());
+    assert_eq!(panel.snapshot(), 100);
+    drop(panel);
+    timeout(limit, tx.closed()).await.unwrap();
+}
+
+#[test]
+fn panel_commands_forward_opaque_ids_and_reject_bad_values() {
+    let parse = |command: Value| {
+        serde_json::from_value::<Command>(json!({"action":"audio","command":command}))
+    };
+    let id = "audio: USB \"speaker\" 🖥️";
+    let parsed = parse(json!({"action":"select", "id":id})).unwrap();
+    assert!(
+        matches!(parsed, Command::Audio { command: audio::Command::Select { id: received } } if received == id)
+    );
+    for command in [
+        json!({"action":"off"}),
+        json!({"action":"refresh"}),
+        json!({"action":"retry"}),
+        json!({"action":"enable","id":id,"enabled":true}),
+        json!({"action":"volume","id":id,"volume":75}),
+        json!({"action":"mute","id":id,"muted":true}),
+        json!({"action":"remember","remember":true}),
+    ] {
+        parse(command).unwrap();
+    }
+    assert!(parse(json!({"action":"volume","id":id,"volume":-1})).is_err());
+    assert!(parse(json!({"action":"select","name":"Speakers"})).is_err());
+    assert!(matches!(
+        serde_json::from_str::<Command>(r#"{"action":"save_diagnostics"}"#),
+        Ok(Command::SaveDiagnostics)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]

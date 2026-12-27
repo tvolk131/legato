@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 use legato_engine::{
     Engine, Status,
     arrange::{self, Editor, EditorPeer},
+    audio,
     config::{Config, Key, KeyMapping, Remap, Target},
+    diagnostics::Dashboard,
     keys,
 };
 use legato_net::{EndpointId, Nearby, NearbyEvent, PairAttempt, PairOutcome};
@@ -24,6 +26,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use tokio::sync::watch;
 
 /// The most notices kept for the log view; the window shows the latest.
 const MAX_NOTICES: usize = 50;
@@ -165,6 +168,10 @@ fn os_name(os: Os) -> &'static str {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Audio {
+        command: audio::Command,
+    },
+    SaveDiagnostics,
     Sharing {
         enabled: bool,
     },
@@ -271,6 +278,8 @@ struct Bridge {
     engine: Arc<Engine>,
     state: Shared,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    audio: Option<PanelWatch<audio::State>>,
+    diagnostics: Option<PanelWatch<Dashboard>>,
 }
 
 static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
@@ -608,6 +617,8 @@ fn start() -> bool {
         engine,
         state,
         tasks,
+        audio: None,
+        diagnostics: None,
     });
     changed();
     true
@@ -619,6 +630,93 @@ fn start() -> bool {
 pub extern "C" fn legato_set_observer(observer: Option<extern "C" fn()>) {
     *lock(&OBSERVER) = observer;
     PENDING.store(false, Ordering::Release);
+}
+
+// The two live panels have independent subscriptions. A meter tick mustn't rebuild
+// the desk, or serialize anything for a window that's closed or covered.
+struct PanelWatch<T> {
+    latest: watch::Receiver<T>,
+    pending: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl<T: Clone + Send + Sync + 'static> PanelWatch<T> {
+    #[allow(
+        clippy::redundant_closure,
+        reason = "Rust 1.99 requires a Rust closure to call an extern C function as Fn()"
+    )]
+    fn observe(updates: watch::Receiver<T>, observer: Option<extern "C" fn()>) -> Option<Self> {
+        let notify = observer?;
+        Some(Self::new(updates, move || notify()))
+    }
+
+    fn new(mut updates: watch::Receiver<T>, notify: impl Fn() + Send + 'static) -> Self {
+        let latest = updates.clone();
+        let pending = Arc::new(AtomicBool::new(false));
+        let waiting = pending.clone();
+        let task = runtime().spawn(async move {
+            // Announce the initial value even if the channel never changes.
+            loop {
+                if !waiting.swap(true, Ordering::AcqRel) {
+                    notify();
+                }
+                if updates.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            latest,
+            pending,
+            task,
+        }
+    }
+
+    fn snapshot(&self) -> T {
+        self.pending.store(false, Ordering::Release);
+        self.latest.borrow().clone()
+    }
+}
+
+impl<T> Drop for PanelWatch<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Start observing the mixer, or pass null to unsubscribe. Like the main
+/// observer, callbacks can arrive on any thread and only signal a pending read.
+#[unsafe(no_mangle)]
+pub extern "C" fn legato_watch_audio(observer: Option<extern "C" fn()>) {
+    let _ = catch_unwind(|| {
+        if let Some(b) = lock(&BRIDGE).as_mut() {
+            b.audio = PanelWatch::observe(b.engine.audio_updates(), observer);
+        }
+    });
+}
+
+/// Returns the latest mixer state, or JSON null after unsubscribing.
+#[unsafe(no_mangle)]
+pub extern "C" fn legato_audio_snapshot() -> *mut c_char {
+    let state = catch_unwind(|| Some(lock(&BRIDGE).as_ref()?.audio.as_ref()?.snapshot()));
+    encoded(&state.unwrap_or_default())
+}
+
+/// Start observing the diagnostics dashboard, or pass null to unsubscribe.
+#[unsafe(no_mangle)]
+pub extern "C" fn legato_watch_diagnostics(observer: Option<extern "C" fn()>) {
+    let _ = catch_unwind(|| {
+        if let Some(b) = lock(&BRIDGE).as_mut() {
+            b.diagnostics = PanelWatch::observe(b.engine.diagnostics_updates(), observer);
+        }
+    });
+}
+
+/// Returns the latest dashboard, or JSON null after unsubscribing.
+#[unsafe(no_mangle)]
+pub extern "C" fn legato_diagnostics_snapshot() -> *mut c_char {
+    let state = catch_unwind(|| Some(lock(&BRIDGE).as_ref()?.diagnostics.as_ref()?.snapshot()));
+    encoded(&state.unwrap_or_default())
 }
 
 // ---- Snapshots ----
@@ -809,9 +907,11 @@ fn setting(config: &mut Config, key: &str, value: Value) -> Result<()> {
     Ok(())
 }
 
-fn command(command: Command, engine: Arc<Engine>, state: Shared) -> Result<()> {
+fn command(command: Command, engine: Arc<Engine>, state: Shared) -> Result<Option<PathBuf>> {
     let _entered = runtime().enter();
     match command {
+        Command::Audio { command } => engine.audio_command(command)?,
+        Command::SaveDiagnostics => return engine.save_diagnostics().map(Some),
         Command::Sharing { enabled: true } => engine.start_sharing()?,
         Command::Sharing { enabled: false } => runtime().block_on(engine.stop_sharing()),
         Command::Pair { id } => {
@@ -861,7 +961,7 @@ fn command(command: Command, engine: Arc<Engine>, state: Shared) -> Result<()> {
                             let _ = attempt.decide(false).await;
                         });
                     }
-                    return Ok(());
+                    return Ok(None);
                 }
                 let attempt = s.attempt.take().context("no pairing attempt")?;
                 if let Some(p) = s.pairing.as_mut() {
@@ -965,7 +1065,7 @@ fn command(command: Command, engine: Arc<Engine>, state: Shared) -> Result<()> {
             engine.update_config(|c| remove_key_mapping(c, mapping))?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn parse_key_mapping(target: Target, from: &str, to: &str) -> Result<KeyMapping> {
@@ -1040,6 +1140,8 @@ pub extern "C" fn legato_key_targets() -> *mut c_char {
 struct Reply {
     ok: bool,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
 }
 
 /// Runs a JSON [`Command`] and returns a JSON reply, `{"ok":true}` or
@@ -1049,7 +1151,7 @@ struct Reply {
 /// `input` must be null or a NUL-terminated string that stays readable for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn legato_command(input: *const c_char) -> *mut c_char {
-    let run = || -> Result<()> {
+    let run = || -> Result<Option<PathBuf>> {
         if input.is_null() {
             bail!("null command");
         }
@@ -1067,13 +1169,15 @@ pub unsafe extern "C" fn legato_command(input: *const c_char) -> *mut c_char {
         .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error; see the log for details")));
     changed();
     encoded(&match result {
-        Ok(()) => Reply {
+        Ok(path) => Reply {
             ok: true,
             error: None,
+            path,
         },
         Err(e) => Reply {
             ok: false,
             error: Some(format!("{e:#}")),
+            path: None,
         },
     })
 }
@@ -1083,9 +1187,11 @@ pub unsafe extern "C" fn legato_command(input: *const c_char) -> *mut c_char {
 pub extern "C" fn legato_shutdown() {
     let _ = catch_unwind(|| {
         *lock(&OBSERVER) = None;
-        let Some(bridge) = lock(&BRIDGE).take() else {
+        let Some(mut bridge) = lock(&BRIDGE).take() else {
             return;
         };
+        bridge.audio = None;
+        bridge.diagnostics = None;
         {
             let mut s = lock(&bridge.state);
             if let Some(task) = s.pairing_task.take() {

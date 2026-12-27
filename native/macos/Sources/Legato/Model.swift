@@ -156,34 +156,57 @@ struct Snapshot: Decodable, Equatable {
 
 enum Page: String, CaseIterable, Identifiable {
     case devices = "Devices", arrangement = "Arrangement"
+    case audio = "Audio", diagnostics = "Diagnostics"
     var id: Self { self }
-    var symbol: String { self == .devices ? "desktopcomputer" : "rectangle.3.group" }
+    var symbol: String {
+        switch self {
+        case .devices: "desktopcomputer"
+        case .arrangement: "rectangle.3.group"
+        case .audio: "speaker.wave.2"
+        case .diagnostics: "waveform.path.ecg"
+        }
+    }
 }
 
 /// Owns calls into the Rust engine, off the main thread. Some calls block briefly
 /// (starting, turning sharing off, quitting) while input is handed back.
 actor Bridge {
     private let replyDecoder = JSONDecoder()
+    private let send: @Sendable (String) throws -> Data
+
+    init(send: @escaping @Sendable (String) throws -> Data = { json in
+        try Bridge.take(json.withCString { legato_command($0) })
+    }) {
+        self.send = send
+    }
 
     func start() -> Bool { legato_start() }
 
     func snapshot() throws -> Snapshot {
-        try Snapshot.decode(take(legato_snapshot()))
+        try Snapshot.decode(Self.take(legato_snapshot()))
     }
 
-    func command(_ json: String) throws {
-        struct Reply: Decodable { var ok: Bool; var error: String? }
-        let data = try take(json.withCString { legato_command($0) })
+    func audio() throws -> AudioPanel? {
+        try replyDecoder.decode(AudioPanel?.self, from: Self.take(legato_audio_snapshot()))
+    }
+
+    func diagnostics() throws -> Dashboard? {
+        try replyDecoder.decode(Dashboard?.self, from: Self.take(legato_diagnostics_snapshot()))
+    }
+
+    func command(_ json: String) throws -> String? {
+        struct Reply: Decodable { var ok: Bool; var error: String?; var path: String? }
+        let data = try send(json)
         let reply = try replyDecoder.decode(Reply.self, from: data)
         if !reply.ok { throw LegatoError(reply.error ?? "The operation failed.") }
+        return reply.path
     }
 
     func shutdown() { legato_shutdown() }
 
-    private func take(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Data {
-        guard let pointer else { throw LegatoError("Legato returned no data.") }
-        defer { legato_free(pointer) }
-        return Data(bytes: pointer, count: strlen(pointer))
+    private static func take(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Data {
+        guard let data = takeBridgeJSON(pointer) else { throw LegatoError("Legato returned no data.") }
+        return data
     }
 }
 
@@ -198,6 +221,14 @@ struct LegatoError: LocalizedError {
 /// this is a `nonisolated` function. Rust coalesces calls until the next snapshot.
 nonisolated func engineChanged() {
     Task { @MainActor in AppModel.observed?.refresh() }
+}
+
+nonisolated func audioChanged() {
+    Task { @MainActor in await AppModel.observed?.readAudio() }
+}
+
+nonisolated func diagnosticsChanged() {
+    Task { @MainActor in await AppModel.observed?.readDiagnostics() }
 }
 
 @MainActor @Observable final class AppModel {
@@ -215,16 +246,35 @@ nonisolated func engineChanged() {
         }
     }
     var unpair: Device?
-    var page = Page.devices
+    var page = Page.devices {
+        didSet { if page != oldValue { updatePanels(openingAudio: mainVisible && page == .audio) } }
+    }
+    var audio: AudioPanel?
+    var audioError: String?
+    var diagnostics: Dashboard?
+    var diagnosticsError: String?
+    var savedDiagnostics: String?
+    var savingDiagnostics = false
+    @ObservationIgnored var mainVisible = false {
+        didSet { if mainVisible != oldValue { updatePanels(openingAudio: mainVisible && page == .audio) } }
+    }
+    @ObservationIgnored var menuVisible = false {
+        didSet { if menuVisible != oldValue { updatePanels(openingAudio: menuVisible) } }
+    }
+    @ObservationIgnored private var watchingAudio = false
+    @ObservationIgnored private var watchingDiagnostics = false
+    @ObservationIgnored private var lastCommand: Task<Void, Never>?
     var loginEnabled = false
     /// Renders fixtures without starting the engine (screenshot tests).
     @ObservationIgnored var fixture = false
     /// Shows the main window; set by the scene, which owns `openWindow`.
     @ObservationIgnored var openMainWindow: (() -> Void)?
-    @ObservationIgnored private let bridge = Bridge()
+    @ObservationIgnored private let bridge: Bridge
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var stopped = false
+
+    init(bridge: Bridge = Bridge()) { self.bridge = bridge }
 
     func start() async {
         guard !fixture, !starting, !state.ready else { return }
@@ -252,7 +302,9 @@ nonisolated func engineChanged() {
         guard next != state, !stopped else { return }
         let incoming = next.pairing != nil && next.pairing?.id != state.pairing?.id
         let reveal = next.reveal.flatMap { $0.sequence != state.reveal?.sequence ? $0 : nil }
+        let readyChanged = next.ready != state.ready
         state = next
+        if readyChanged { updatePanels() }
         if let reveal {
             NSWorkspace.shared.activateFileViewerSelecting(reveal.paths.map { URL(fileURLWithPath: $0) })
         }
@@ -262,22 +314,97 @@ nonisolated func engineChanged() {
         }
     }
 
+    // The observers only register a watch. All reads, device enumeration,
+    // settings writes and diagnostic exports run on the bridge actor.
+    private func updatePanels(openingAudio: Bool = false) {
+        guard !fixture, !stopped else { return }
+        let showAudio = state.ready && (menuVisible || (mainVisible && page == .audio))
+        let showDiagnostics = state.ready && mainVisible && page == .diagnostics
+        let refreshOutputs = showAudio && (openingAudio || !watchingAudio)
+        if watchingAudio != showAudio {
+            watchingAudio = showAudio
+            legato_watch_audio(showAudio ? audioChanged : nil)
+            if !showAudio { audio = nil }
+        }
+        if refreshOutputs { audioCommand("refresh") }
+        if watchingDiagnostics != showDiagnostics {
+            watchingDiagnostics = showDiagnostics
+            legato_watch_diagnostics(showDiagnostics ? diagnosticsChanged : nil)
+            if !showDiagnostics { diagnostics = nil }
+        }
+    }
+
+    fileprivate func readAudio() async {
+        guard watchingAudio else { return }
+        do {
+            if let next = try await bridge.audio(), watchingAudio, next != audio { audio = next }
+        } catch { audioError = error.localizedDescription }
+    }
+
+    fileprivate func readDiagnostics() async {
+        guard watchingDiagnostics else { return }
+        do {
+            if let next = try await bridge.diagnostics(), watchingDiagnostics, next != diagnostics {
+                diagnostics = next
+            }
+        } catch { diagnosticsError = error.localizedDescription }
+    }
+
     func showMainWindow() {
         NSApp.setActivationPolicy(.regular)
         openMainWindow?()
         NSApp.activate()
     }
 
-    func command(_ action: String, _ fields: [String: Any] = [:]) {
-        guard !fixture else { return }
+    func command(_ action: String, _ fields: [String: Any] = [:],
+                 completion: ((Result<String?, Error>) -> Void)? = nil) {
+        guard !fixture, !stopped else { return }
         var object = fields
         object["action"] = action
-        do {
-            let json = String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
-            Task {
-                do { try await bridge.command(json) } catch { report(error) }
+        // Preserve gesture order even when a slow device refresh is in flight.
+        lastCommand = Task { [lastCommand] in
+            await lastCommand?.value
+            do {
+                let json = String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+                let path = try await bridge.command(json)
+                completion?(.success(path))
+            } catch {
+                if let completion { completion(.failure(error)) } else { report(error) }
             }
-        } catch { report(error) }
+        }
+    }
+
+    func audioCommand(_ action: String, _ fields: [String: Any] = [:]) {
+        var request = fields
+        request["action"] = action
+        command("audio", ["command": request]) { result in
+            switch result {
+            case .success: self.audioError = nil
+            case .failure(let error): self.audioError = error.localizedDescription
+            }
+        }
+    }
+
+    func selectOutput(_ id: String?) {
+        // Off must always win, even before a pending selection's watch update.
+        guard let id else { audioCommand("off"); return }
+        guard audio?.outputs.contains(where: { $0.id == id && $0.available }) == true else { return }
+        audioCommand("select", ["id": id])
+    }
+
+    func saveDiagnostics() {
+        guard !savingDiagnostics, !fixture, !stopped else { return }
+        savingDiagnostics = true
+        savedDiagnostics = nil
+        diagnosticsError = nil
+        command("save_diagnostics") { result in
+            self.savingDiagnostics = false
+            switch result {
+            case .success(let path?): self.savedDiagnostics = path
+            case .success(nil): self.diagnosticsError = "Legato didn’t return a file path."
+            case .failure(let error): self.diagnosticsError = error.localizedDescription
+            }
+        }
     }
 
     func setting(_ key: String, _ value: Any) { command("setting", ["key": key, "value": value]) }
@@ -321,6 +448,10 @@ nonisolated func engineChanged() {
     func shutdown() async {
         stopped = true
         guard !fixture else { return }
+        Self.observed = nil
+        watchingAudio = false
+        watchingDiagnostics = false
+        await lastCommand?.value
         await bridge.shutdown()
     }
 }

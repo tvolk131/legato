@@ -28,18 +28,20 @@ them with the same `bundle.sh`, and signs and notarizes the result; see
 
 ## How it fits together
 
-- `Sources/LegatoBridge/include/LegatoBridge.h` is the C ABI. Commands and the
-  state snapshot are JSON; `Tests/LegatoTests/Fixtures/snapshot.json` is a sample
-  the Rust tests write and the Swift tests decode, so both sides agree on it.
-  Regenerate it with `LEGATO_UPDATE_FIXTURES=1 cargo test -p legato-swift-bridge`.
-- The engine calls an observer when its state changes; `AppModel` then reads one
-  snapshot. Calls run on the `Bridge` actor, off the main thread.
+- `Sources/LegatoBridge/include/LegatoBridge.h` is the C ABI. The bridge uses
+  JSON for commands and snapshots. The Rust tests write examples to
+  `Tests/LegatoTests/Fixtures` and the Swift tests decode them.
+  Regenerate them with `LEGATO_UPDATE_FIXTURES=1 cargo test -p legato-swift-bridge`.
+- The engine signals a change and `AppModel` reads one snapshot. The mixer and
+  diagnostics use independent watches, active only while their views are visible.
+  The `Bridge` actor runs commands and reads off the main thread.
 - Arrangement editing and snapping live in `legato_engine::arrange`, shared with
   the Iced app.
-- The window uses NavigationSplitView (Devices, Arrangement), sheets for adding a
-  device and pairing, a Settings scene (Command-comma) and a MenuBarExtra. Legato
-  appears in the Dock only while its window is open. Closing the window leaves the
-  engine running; Quit waits for sharing to stop and input to be restored.
+- The window uses NavigationSplitView (Devices, Arrangement, Audio, Diagnostics),
+  sheets for adding a device and pairing, a Settings scene (Command-comma) and
+  a MenuBarExtra. Legato appears in the Dock only while its window is open.
+  Closing the window leaves the engine running. Quit waits for sharing to stop
+  and input to be restored.
 - Opening a second copy shows the running one instead.
 - "Open at login" registers `Contents/Library/LaunchAgents/<bundle id>.login.plist`
   ([LoginAgent.plist](LoginAgent.plist)) with SMAppService. It starts Legato with
@@ -50,6 +52,22 @@ them with the same `bundle.sh`, and signs and notarizes the result; see
 
 The display viewer and display options are Windows-only.
 
+## Audio and diagnostics
+
+Choose an output in Audio or from the menu bar. A local output waits for you
+to approve at least one paired computer in Sources. That computer also has to
+choose this Mac. Enable the Mac’s own source only if its apps play elsewhere,
+or you’ll hear a second copy. Use each source’s slider and mute button to set
+its contribution to the mix.
+
+Choosing **Mirror to** lets that computer hear this Mac’s system playback,
+including calls and alerts. Audio keeps playing on the Mac. Choose **Off** to
+stop. Turn on **Remember this arrangement** to save the selection and reconnect
+when Legato starts. If the output disappears, reconnect it and use Refresh or Retry.
+
+In Diagnostics, **Save last 30 seconds** writes the recent metrics to a file.
+The panel shows the path and can reveal the file in Finder.
+
 ## Tests
 
 ```sh
@@ -57,13 +75,16 @@ cargo test -p legato-swift-bridge
 native/macos/test.sh
 ```
 
-The bridge tests cover commands, settings, pairing cancellation, notices and the
-JSON contract. The Swift suite decodes the contract fixture and compares screenshots;
-see [Tests/README.md](Tests/README.md). CI runs both on macOS 26.
+The bridge tests cover commands, watch updates, settings, pairing cancellation,
+notices and the JSON contract. The Swift suite decodes the contract fixtures,
+checks command ordering and export results, and compares screenshots.
+See [Tests/README.md](Tests/README.md) for snapshot details. CI runs both on macOS 26.
 
 Screenshots show layout, not runtime behavior. Check these on real hardware with
 the same candidate on both machines: pairing and arrangement with Windows, input
-handover, clipboard and files, extra-display hosting, closing and reopening the
+handover, clipboard and files, extra-display hosting, audio in both directions,
+menu bar switching with the window closed, saved audio across a restart,
+headphone removal and recovery, diagnostic exports, closing and reopening the
 window during pairing, the login item and hidden launch, crash restart, and
 permission retention across a signed upgrade from the Iced app.
 

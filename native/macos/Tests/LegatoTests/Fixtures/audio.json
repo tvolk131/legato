@@ -1,0 +1,69 @@
+{
+  "selected": "uid:USB 1",
+  "outputs": [
+    {
+      "id": "uid:USB 1",
+      "name": "MacBook Pro · Studio Headphones",
+      "remote": false,
+      "available": true
+    },
+    {
+      "id": "uid:builtin",
+      "name": "MacBook Pro · Speakers",
+      "remote": false,
+      "available": true
+    },
+    {
+      "id": "peer:pc",
+      "name": "Windows PC · Desktop Speakers",
+      "remote": true,
+      "available": true
+    },
+    {
+      "id": "peer:laptop",
+      "name": "Travel laptop",
+      "remote": true,
+      "available": false
+    }
+  ],
+  "sources": [
+    {
+      "id": "pc",
+      "name": "Windows PC",
+      "local": false,
+      "selectable": true,
+      "enabled": true,
+      "volume": 75,
+      "muted": false,
+      "level": 48,
+      "active": true,
+      "stats": null
+    },
+    {
+      "id": "laptop",
+      "name": "Travel laptop",
+      "local": false,
+      "selectable": true,
+      "enabled": false,
+      "volume": 100,
+      "muted": false,
+      "level": 0,
+      "active": false,
+      "stats": null
+    },
+    {
+      "id": "this-mac",
+      "name": "MacBook Pro",
+      "local": true,
+      "selectable": true,
+      "enabled": false,
+      "volume": 100,
+      "muted": false,
+      "level": 0,
+      "active": false,
+      "stats": null
+    }
+  ],
+  "remember": true,
+  "status": "Playing audio from Windows PC."
+}

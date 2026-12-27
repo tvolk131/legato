@@ -16,6 +16,8 @@ struct RootView: View {
                 switch model.page {
                 case .devices: DevicesView(model: model)
                 case .arrangement: ArrangementView(model: model)
+                case .audio: AudioView(model: model)
+                case .diagnostics: DiagnosticsView(model: model)
                 }
             }
             .navigationTitle(model.page.rawValue)
@@ -31,6 +33,7 @@ struct RootView: View {
             }
         }
         .frame(minWidth: 680, minHeight: 500)
+        .background(WindowVisibility { model.mainVisible = $0 })
         .sheet(isPresented: $model.discovering) { DiscoveryView(model: model) }
         // Stop accepting pairing requests along with the window.
         .onDisappear { model.discovering = false }
