@@ -131,7 +131,8 @@ impl Receiver {
                     out.push(Inject::Scroll(scroll));
                 }
             }
-            Control::FileCancel { .. }
+            Control::Audio(_)
+            | Control::FileCancel { .. }
             | Control::Screens(_)
             | Control::Yield
             | Control::Placement { .. }

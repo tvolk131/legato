@@ -3,7 +3,7 @@
 //! Exactly one connection per pair of machines: the machine with the smaller id dials,
 //! the other accepts. (iroh also misbehaves with several connections to one peer.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -281,6 +281,7 @@ pub struct Session {
     pub remote: Hello,
     /// Features supported by both endpoints for the lifetime of this connection.
     pub features: Negotiated,
+    pub(crate) audio: Option<Arc<crate::audio::Inbox>>,
     pub(crate) conn: Connection,
     control: mpsc::UnboundedSender<Control>,
     datagram_failed: AtomicBool,
@@ -525,6 +526,7 @@ pub(crate) struct Dialer {
 #[derive(Debug)]
 pub(crate) struct Hub {
     hello: Hello,
+    audio_peers: HashSet<EndpointId>,
     events: mpsc::UnboundedSender<SessionEvent>,
     active: HashMap<EndpointId, Arc<Session>>,
     /// One dial loop per peer: a second would keep replacing the first's connection.
@@ -571,6 +573,7 @@ impl Hub {
 
     pub(crate) fn unpair(&mut self, peer: &EndpointId) {
         self.issues.remove(peer);
+        self.audio_peers.remove(peer);
         if let Some(session) = self.active.remove(peer) {
             session.close_with(crate::NOT_PAIRED_CODE, b"unpaired");
             // Report the disconnect here before aborting any dialer task (which runs
@@ -610,6 +613,7 @@ pub(crate) fn start(
     shared: Arc<Shared>,
     endpoint: Endpoint,
     hello: Hello,
+    audio_peers: HashSet<EndpointId>,
 ) -> mpsc::UnboundedReceiver<SessionEvent> {
     let (events, rx) = mpsc::unbounded_channel();
     let own = endpoint.id();
@@ -622,6 +626,7 @@ pub(crate) fn start(
         .collect();
     let old = shared.sessions.lock().unwrap().replace(Hub {
         hello,
+        audio_peers,
         events,
         active: HashMap::new(),
         dialers,
@@ -784,8 +789,8 @@ pub(crate) async fn dial(
     };
     let handshake = async {
         let (mut send, mut recv) = conn.open_bi().await?;
-        let hello = our_hello(shared)?;
-        let (remote, features) = handshake(&mut send, &mut recv, &hello).await?;
+        let (hello, audio) = our_hello(shared, peer)?;
+        let (remote, features) = handshake(&mut send, &mut recv, &hello, audio).await?;
         Ok::<_, anyhow::Error>((send, recv, remote, features, hello.screens))
     }
     .await;
@@ -808,13 +813,13 @@ pub(crate) async fn dial(
     run(shared, conn, send, recv, remote, features, screens).await
 }
 
-fn our_hello(shared: &Shared) -> Result<Hello> {
+fn our_hello(shared: &Shared, peer: EndpointId) -> Result<(Hello, bool)> {
     shared
         .sessions
         .lock()
         .unwrap()
         .as_ref()
-        .map(|hub| hub.hello.clone())
+        .map(|hub| (hub.hello.clone(), hub.audio_peers.contains(&peer)))
         .context("sessions are not running")
 }
 
@@ -822,6 +827,7 @@ async fn handshake(
     send: &mut SendStream,
     recv: &mut RecvStream,
     ours: &Hello,
+    audio: bool,
 ) -> Result<(Hello, Negotiated)> {
     // Both sides write first so even a protocol 13 peer can show both versions.
     write_frame(send, &Greeting::Hello(ours.clone())).await?;
@@ -836,12 +842,12 @@ async fn handshake(
         }
         .into());
     }
-    write_frame(send, &features::SUPPORTED).await?;
+    write_frame(send, &features::offer(audio)).await?;
     let offer = timeout(HELLO_TIMEOUT, read_payload(recv))
         .await
         .context("timed out waiting for feature offer")??
         .context("peer closed before feature negotiation")?;
-    match Negotiated::negotiate(&offer) {
+    match Negotiated::negotiate_for(&offer, audio) {
         Ok(features) => Ok((hello, features)),
         Err(legato_proto::DecodeError::RequiredFeature(feature)) => {
             // Either side can read the other's offer before its own has
@@ -870,7 +876,11 @@ async fn run(
 ) -> Result<()> {
     let peer = conn.remote_id();
     let (control, mut outgoing) = mpsc::unbounded_channel();
+    let audio = features
+        .supports(features::AUDIO)
+        .then(|| Arc::new(crate::audio::Inbox::new()));
     let session = Arc::new(Session {
+        audio: audio.clone(),
         peer,
         remote,
         features,
@@ -887,6 +897,10 @@ async fn run(
         if !shared.allowed.read().unwrap().contains(&peer) {
             conn.close(crate::NOT_PAIRED_CODE.into(), b"unpaired");
             bail!("{} was unpaired during the handshake", peer.fmt_short());
+        }
+        if audio.is_some() && !hub.audio_peers.contains(&peer) {
+            conn.close(0u32.into(), b"audio selection changed");
+            bail!("audio selection changed during the handshake");
         }
         hub.issues.remove(&peer);
         if let Some(old) = hub.active.insert(peer, session.clone()) {
@@ -934,10 +948,19 @@ async fn run(
     });
     tasks.spawn({
         let events = events.clone();
+        let audio = audio.clone();
         async move {
             while let Some(frame) = read_payload(&mut recv).await? {
-                if let Some(msg) = Control::decode(&frame, features)? {
-                    let _ = events.send(SessionEvent::Control { peer, msg });
+                match Control::decode(&frame, features)? {
+                    Some(Control::Audio(signal)) => {
+                        if let Some(inbox) = &audio {
+                            inbox.signal(signal);
+                        }
+                    }
+                    Some(msg) => {
+                        let _ = events.send(SessionEvent::Control { peer, msg });
+                    }
+                    None => {}
                 }
             }
             Ok(())
@@ -949,6 +972,12 @@ async fn run(
         async move {
             loop {
                 let bytes = conn.read_datagram().await?;
+                if bytes.first() == Some(&legato_proto::audio::TAG) {
+                    if let Some(inbox) = &audio {
+                        inbox.receive(bytes);
+                    }
+                    continue;
+                }
                 match legato_proto::decode_datagram(&bytes) {
                     Ok(msg) => {
                         let _ = events.send(SessionEvent::Datagram { peer, msg });
@@ -1149,7 +1178,7 @@ impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let shared = &self.0;
         let peer = conn.remote_id();
-        let hello = match our_hello(shared) {
+        let (hello, audio) = match our_hello(shared, peer) {
             Ok(hello) => hello,
             Err(_) => {
                 conn.close(1u32.into(), b"not sharing input right now");
@@ -1158,7 +1187,7 @@ impl ProtocolHandler for Handler {
         };
         let handshake = async {
             let (mut send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await??;
-            match handshake(&mut send, &mut recv, &hello).await {
+            match handshake(&mut send, &mut recv, &hello, audio).await {
                 Ok((remote, features)) => Ok((send, recv, remote, features)),
                 Err(e) => {
                     if let Some(issue) = e.downcast_ref::<PeerIssue>() {

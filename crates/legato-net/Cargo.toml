@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+crossbeam-queue = "0.3.14"
 directories.workspace = true
 iroh.workspace = true
 iroh-mdns-address-lookup.workspace = true

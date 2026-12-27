@@ -216,7 +216,7 @@ async fn greet(
     let Greeting::Hello(remote) = expect_frame(&mut recv).await.unwrap();
     assert_eq!(remote, hello(listener));
     let advertised: Vec<VersionRange> = expect_frame(&mut recv).await.unwrap();
-    assert_eq!(advertised, SUPPORTED);
+    assert_eq!(advertised, offer(false));
     assert!(!advertised.iter().any(|v| v.feature == AUDIO));
     (conn, send, recv)
 }
@@ -1523,4 +1523,76 @@ fn relay_drops_are_only_warned_about_when_they_last() {
     // The next loss gets its own grace period.
     assert_eq!(log.update(at(70_000), None), None);
     assert_eq!(log.deadline(), Some(at(70_000) + RELAY_GRACE));
+}
+
+#[tokio::test]
+async fn only_mutually_selected_peers_can_exchange_audio_alongside_input() {
+    use legato_proto::audio::{Header, Signal};
+    use std::num::NonZeroU64;
+
+    let a = node("audio-source", Os::Windows).await;
+    let b = node("audio-output", Os::MacOs).await;
+    let c = node("input-only", Os::Windows).await;
+    pair(&a, &b, true, true).await;
+    pair(&b, &c, true, true).await;
+    for peer in [&a, &c] {
+        peer.remember(b.addr());
+        b.remember(peer.addr());
+    }
+    let mut ae = a.start_sessions_with_audio(hello(&a), HashSet::from([b.id()]));
+    let mut be = b.start_sessions_with_audio(hello(&b), HashSet::from([a.id()]));
+    let mut ce = c.start_sessions_with_audio(hello(&c), HashSet::from([b.id()]));
+    let ab = next_connected(&mut ae).await;
+    let cb = next_connected(&mut ce).await;
+    let mut ba = next_connected(&mut be).await;
+    let mut bc = next_connected(&mut be).await;
+    if ba.peer != a.id() {
+        std::mem::swap(&mut ba, &mut bc);
+    }
+    let id = NonZeroU64::new(9).unwrap();
+    let header = Header {
+        stream: id,
+        seq: 33,
+    };
+    for session in [&bc, &cb] {
+        assert!(session.audio().is_none());
+        assert!(!session.send(Control::Audio(Signal::Offer(id))));
+        assert!(session.send_audio(header, &[2]).is_err());
+    }
+    assert!(ab.send(Control::Audio(Signal::Offer(id))));
+    // The next reliable control acts as a barrier and must bypass audio.
+    assert!(ab.send(Control::Yield));
+    timeout(Duration::from_secs(5), async {
+        assert_matches!(
+            be.recv().await,
+            Some(SessionEvent::Control {
+                msg: Control::Yield,
+                ..
+            })
+        );
+        let inbox = ba.audio().unwrap();
+        assert_eq!(inbox.next_signal().unwrap(), Some(Signal::Offer(id)));
+        assert!(ab.send_audio(header, &[7; 300]).unwrap());
+        // Bad audio is dropped without ending the session.
+        ab.conn
+            .send_datagram(bytes::Bytes::from_static(&[legato_proto::audio::TAG]))
+            .unwrap();
+        let motion = Datagram::Pointer {
+            seq: 2,
+            pos: Point::new(42., 70.),
+        };
+        assert!(ab.send_datagram(&motion));
+        assert_matches!(be.recv().await, Some(SessionEvent::Datagram { msg, .. }) if msg == motion);
+        let packet = loop {
+            if let Some(packet) = inbox.next_packet() {
+                break packet;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(packet.header, header);
+        assert_eq!(&packet.opus[..], &[7; 300]);
+        assert!(inbox.next_packet().is_none());
+    })
+    .await
+    .unwrap();
 }
