@@ -1,7 +1,7 @@
 //! Per-connection queues for the audio worker. Media never enters the
 //! unbounded input event channel. Dropping a session discards its queues.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
@@ -28,6 +28,7 @@ pub struct Packet {
 pub struct Inbox {
     signals: ArrayQueue<Signal>,
     packets: ArrayQueue<Packet>,
+    evictions: AtomicU64,
     failed: AtomicBool,
     worker: OnceLock<thread::Thread>,
     // Coalesce output changes while a native permission dialog is open.
@@ -39,6 +40,7 @@ impl Inbox {
         Self {
             signals: ArrayQueue::new(SIGNALS),
             packets: ArrayQueue::new(PACKETS),
+            evictions: AtomicU64::default(),
             failed: AtomicBool::new(false),
             worker: OnceLock::new(),
             output: Mutex::default(),
@@ -71,12 +73,22 @@ impl Inbox {
     }
 
     pub(crate) fn receive(&self, bytes: Bytes) {
-        if let Some(header) = Header::decode(&bytes) {
-            self.packets.force_push(Packet {
-                header,
-                opus: bytes.slice(audio::HEADER_LEN..),
-            });
+        if let Some(header) = Header::decode(&bytes)
+            && self
+                .packets
+                .force_push(Packet {
+                    header,
+                    opus: bytes.slice(audio::HEADER_LEN..),
+                })
+                .is_some()
+        {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Packets evicted by a full receiver queue since the worker last read it.
+    pub fn take_evictions(&self) -> u64 {
+        self.evictions.swap(0, Ordering::Relaxed)
     }
 
     pub fn next_signal(&self) -> Result<Option<Signal>> {
@@ -133,6 +145,8 @@ mod tests {
         for seq in 0..30 {
             inbox.receive(Header { stream, seq }.encode(&[1]).unwrap().into());
         }
+        assert_eq!(inbox.take_evictions(), 30 - PACKETS as u64);
+        assert_eq!(inbox.take_evictions(), 0);
         assert_eq!(inbox.next_packet().unwrap().header.seq, 30 - PACKETS as u32);
         for _ in 0..SIGNALS {
             inbox.signal(Signal::Offer(stream));

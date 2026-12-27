@@ -316,13 +316,15 @@ impl<B: AudioBackend> Router<B> {
         if let Some(old) = self.links.remove(&peer) {
             self.update_mix(old.contributed());
         }
-        if session.audio().is_none() {
+        let Some(inbox) = session.audio() else {
             let _ = self.status.send(Status::Problem(format!(
                 "Audio unavailable with {}. Enable audio for this device on both computers.",
                 session.remote.name
             )));
             return;
-        }
+        };
+        // Exclude overflows from a prior stream on this session.
+        inbox.take_evictions();
         let (phase, id, gain) = match &self.route {
             Route::MirrorTo(_) => {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -519,6 +521,7 @@ impl<B: AudioBackend> Link<B> {
                 })?;
             }
             Phase::Playing(player) => {
+                self.dropped += inbox.take_evictions();
                 // Bound the amount of work a single peer can request per tick.
                 for _ in 0..12 {
                     let Some(packet) = inbox.next_packet() else {

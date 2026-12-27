@@ -20,6 +20,7 @@ pub mod arrange;
 pub mod audio;
 mod clipboard;
 pub mod config;
+pub mod diagnostics;
 pub mod extend;
 pub mod files;
 pub mod keys;
@@ -117,6 +118,7 @@ pub struct Engine {
     net: Net,
     audio_state: watch::Sender<audio::State>,
     audio: Arc<audio::Panel>,
+    diagnostics: diagnostics::Diagnostics,
     /// Held for the engine's lifetime: only one Legato (app or CLI) per state directory,
     /// since they share an identity.
     _lock: std::fs::File,
@@ -154,7 +156,8 @@ impl Engine {
         let known_screens = load_known_screens(&dir);
         let (status, _) = broadcast::channel(256);
         let audio_state = watch::Sender::default();
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
+            diagnostics: diagnostics::Diagnostics::default(),
             audio: audio::Panel::new(&net, audio_state.clone()),
             net,
             audio_state,
@@ -171,7 +174,9 @@ impl Engine {
             viewer_frames: watch::Sender::new(None),
             viewer_stats: watch::Sender::new(None),
             viewer_cursor: watch::Sender::new(legato_proto::CursorShape::Arrow),
-        }))
+        });
+        engine.start_diagnostics();
+        Ok(engine)
     }
 
     pub fn net(&self) -> &Net {
@@ -363,6 +368,7 @@ impl Engine {
                 engine.audio.stop();
             }
             engine.net.stop_sessions();
+            engine.diagnostics.sessions_changed();
             let _ = engine.status.send(Status::Sharing(false));
         });
         *sharing = Some(Sharing { stop, task });
@@ -463,6 +469,12 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     pub(crate) fn status(&self, status: Status) {
+        if matches!(
+            status,
+            Status::PeerConnected { .. } | Status::PeerDisconnected { .. }
+        ) {
+            self.engine.diagnostics.sessions_changed();
+        }
         let _ = self.engine.status.send(status);
     }
 }
