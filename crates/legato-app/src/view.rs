@@ -19,6 +19,9 @@ use crate::editor::Editor;
 use crate::keys;
 use crate::model::{KeyMappingDraft, Model, Page, PairingStage, os_name};
 
+mod audio;
+mod diagnostics;
+
 pub fn root(m: &Model) -> Element<'_, Message> {
     responsive(move |size| window_contents(m, size)).into()
 }
@@ -38,7 +41,9 @@ fn window_contents(m: &Model, size: Size) -> Element<'_, Message> {
         [
             (Page::Devices, "Devices", IconName::Devices),
             (Page::Arrangement, "Arrangement", IconName::Dashboard),
+            (Page::Audio, "Audio", IconName::GraphicEq),
             (Page::Settings, "Settings", IconName::Settings),
+            (Page::Diagnostics, "Diagnostics", IconName::VitalSigns),
         ]
         .map(|(page, label, name)| {
             let symbol = Symbol::new(name).style(Style::Rounded);
@@ -61,7 +66,9 @@ fn window_contents(m: &Model, size: Size) -> Element<'_, Message> {
             let content = match m.page {
                 Page::Devices => devices(m, width),
                 Page::Arrangement => arrangement(m),
+                Page::Audio => audio::page(&m.audio),
                 Page::Settings => settings(m, width),
+                Page::Diagnostics => diagnostics::page(m),
             };
             let content = container(content).padding([8, 24]).width(Length::Fill);
             if m.page == Page::Arrangement {
@@ -82,6 +89,12 @@ fn window_contents(m: &Model, size: Size) -> Element<'_, Message> {
         }),
     );
     let main = modal(main, add_device_dialog(m), m.add_device_open);
+    let picker = if m.page == Page::Audio {
+        audio::picker(&m.audio)
+    } else {
+        dialog(column![])
+    };
+    let main = modal(main, picker, m.audio.picker_open);
     let main = modal(main, display_options_dialog(m), m.display_options_open);
     let main = modal(main, unpair_dialog(m), m.unpair_open);
     let main = modal(main, key_mapping_dialog(m), m.key_mapping_open);
@@ -214,6 +227,14 @@ fn heading(text: &str) -> Element<'_, Message> {
 
 fn body(text: impl Into<String>) -> Element<'static, Message> {
     typography(text.into(), TypeScale::BodyMedium).into()
+}
+
+fn error(text: String) -> Element<'static, Message> {
+    typography(text, TypeScale::BodyMedium)
+        .style(|theme| iced::widget::text::Style {
+            color: Some(theme.colors.error),
+        })
+        .into()
 }
 
 fn transfer_failures(m: &Model) -> Option<Element<'_, Message>> {
