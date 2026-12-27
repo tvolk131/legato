@@ -1,0 +1,34 @@
+{
+  "metrics": [
+    {
+      "section": "Connection",
+      "label": "Windows PC",
+      "value": "Direct · 2 ms"
+    },
+    {
+      "section": "Audio",
+      "label": "Output",
+      "value": "MacBook Pro · Studio Headphones"
+    },
+    {
+      "section": "Audio",
+      "label": "Buffer",
+      "value": "30 ms"
+    },
+    {
+      "section": "Connection",
+      "label": "Travel laptop",
+      "value": "Disconnected"
+    },
+    {
+      "section": "Audio",
+      "label": "Packets dropped",
+      "value": "0"
+    },
+    {
+      "section": "Display",
+      "label": "Resolution",
+      "value": "3840 × 2160"
+    }
+  ]
+}

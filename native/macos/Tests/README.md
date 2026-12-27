@@ -3,7 +3,8 @@
 The Swift Testing suite renders the real SwiftUI/AppKit views from fixtures in an
 offscreen window that never becomes key or main. It does not start the engine,
 send input, touch the clipboard, change login items or request permissions. It
-also decodes `Fixtures/snapshot.json`, the bridge's JSON contract written by
+also decodes `Fixtures/snapshot.json`, `Fixtures/audio.json` and
+`Fixtures/diagnostics.json`, the bridge's JSON contracts written by
 `cargo test -p legato-swift-bridge`.
 
 ```sh
@@ -26,4 +27,5 @@ rendered PNGs are always written to `/tmp/legato-swift-snapshots`, or to
 Settings screenshots compare the input and startup sections; permission rows show
 this process's real state, so they're left out. AppKit's vibrant sidebar inside
 NavigationSplitView doesn't render through `cacheDisplay`, so there are no
-full-window screenshots: check the sidebar, toolbar and menu bar by hand.
+full-window screenshots. The menu bar fixture covers the popover's content.
+Check sidebar navigation, the toolbar and opening and closing the popover by hand.

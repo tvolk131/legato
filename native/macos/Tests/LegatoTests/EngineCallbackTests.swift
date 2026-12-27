@@ -8,10 +8,12 @@ import Testing
 @Suite struct EngineCallbackTests {
     @Test func testEngineCallbackRunsOnOtherThreads() async {
         // The same conversion `legato_set_observer` makes.
-        let callback: @convention(c) () -> Void = engineChanged
-        await Task.detached { callback() }.value
-        let thread = Thread { callback() }
-        thread.start()
-        while !thread.isFinished { try? await Task.sleep(for: .milliseconds(5)) }
+        let callbacks: [@convention(c) () -> Void] = [engineChanged, audioChanged, diagnosticsChanged]
+        for callback in callbacks {
+            await Task.detached { callback() }.value
+            let thread = Thread { callback() }
+            thread.start()
+            while !thread.isFinished { try? await Task.sleep(for: .milliseconds(5)) }
+        }
     }
 }
