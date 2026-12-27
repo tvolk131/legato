@@ -130,6 +130,7 @@ fn pushing_through_the_bottom_edge_enters_the_mac() {
             Action::Send {
                 to: MAC,
                 msg: Control::Enter {
+                    visit: 1,
                     seq: 1,
                     pos: Point::new(864.0, 0.5),
                 },
@@ -319,6 +320,8 @@ fn captured_motion_moves_the_mac_cursor_in_its_units() {
         [Action::Datagram {
             to: MAC,
             msg: Datagram::Motion {
+                visit: 1,
+                after: 1,
                 seq: 2,
                 pos: Point::new(884.0, 10.5),
             },
@@ -541,10 +544,65 @@ fn clicks_carry_the_shared_cursor_position() {
     assert_eq!(
         sent(&h.take()),
         [Control::Button {
+            visit: 1,
+            seq: 2,
             button: Button::Left,
             down: true,
             pos: Point::new(864.0, 0.5),
         }]
+    );
+}
+
+#[test]
+fn motion_follows_each_reliable_position_across_wrap_and_resume() {
+    let mut h = Harness::new();
+    h.c.seq = u32::MAX - 3;
+    h.c.visit = u32::MAX - 1;
+    h.cross_to_mac(1920.0);
+    h.step(1, captured(15.0, 0.0));
+    h.step(1, button(Button::Left, true));
+    h.step(1, captured(15.0, 0.0));
+    h.step(1, button(Button::Left, false));
+    h.step(1, captured(15.0, 0.0));
+    h.step(1, Event::Scroll(Scroll::Wheel { x: 0.0, y: 120.0 }));
+    h.step(1, captured(15.0, 0.0));
+    h.step(1, Event::PeerYield(MAC));
+    h.step(1, captured(15.0, 0.0));
+    let mut positions = vec![];
+    for action in h.take() {
+        match action {
+            Action::Send {
+                msg:
+                    Control::Enter { visit, seq, .. }
+                    | Control::Button { visit, seq, .. }
+                    | Control::Scroll { visit, seq, .. },
+                ..
+            } => positions.push((visit, seq, None)),
+            Action::Datagram {
+                msg: Datagram::Motion {
+                    visit, seq, after, ..
+                },
+                ..
+            } => positions.push((visit, seq, Some(after))),
+            Action::Capture => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let max = u32::MAX;
+    assert_eq!(
+        positions,
+        [
+            (max, max - 2, None),
+            (max, max - 1, Some(max - 2)),
+            (max, max, None),
+            (max, 0, Some(max)),
+            (max, 1, None),
+            (max, 2, Some(1)),
+            (max, 3, None),
+            (max, 4, Some(3)),
+            (0, 5, None),
+            (0, 6, Some(5)),
+        ]
     );
 }
 
@@ -820,7 +878,15 @@ fn scroll_is_forwarded_only_while_remote() {
     h.cross_to_mac(1920.0);
     h.take();
     assert_eq!(h.step(0, Event::Scroll(wheel)), Verdict::Swallow);
-    assert_eq!(sent(&h.take()), [Control::Scroll(wheel)]);
+    assert_eq!(
+        sent(&h.take()),
+        [Control::Scroll {
+            visit: 1,
+            seq: 2,
+            scroll: wheel,
+            pos: Point::new(864.0, 0.5)
+        }]
+    );
 }
 
 #[test]
@@ -1029,7 +1095,7 @@ fn input_over_the_portal_goes_to_the_mac_and_leaving_ends_it() {
     assert_eq!(v, Verdict::Swallow);
     assert_matches!(
         &sent(&h.take())[..],
-        [Control::Button { button: Button::Left, down: true, pos }] if *pos == Point::new(-1728.0, 108.0)
+        [Control::Button { button: Button::Left, down: true, pos, .. }] if *pos == Point::new(-1728.0, 108.0)
     );
     h.step(0, button(Button::Left, false));
     let v = h.step(0, key(A, true));
@@ -1194,17 +1260,37 @@ fn dragging_down_from_the_extra_display_crosses_to_the_macbook_and_back() {
     let out = h.take();
     assert!(out.contains(&Action::Capture));
     assert!(!sent(&out).contains(&Control::Leave));
-    assert!(out.iter().any(|a| matches!(a, Action::Datagram { msg: Datagram::Motion { pos, .. }, .. } if pos.x == 864.0 && (0.0..1.0).contains(&pos.y))));
+    assert!(out.iter().any(|a| matches!(
+        a,
+        Action::Datagram {
+            msg: Datagram::Motion { visit: 1, after: 2, seq: 3, pos },
+            ..
+        } if pos.x == 864.0 && (0.0..1.0).contains(&pos.y)
+    )));
     h.step(8, captured(0.0, -15.0));
+    let out = h.take();
+    assert!(out.iter().any(|a| matches!(
+        a,
+        Action::Datagram {
+            msg: Datagram::Motion {
+                visit: 1,
+                after: 2,
+                seq: 4,
+                ..
+            },
+            ..
+        }
+    )));
     assert!(
-        h.take()
-            .iter()
+        out.iter()
             .any(|a| matches!(a, Action::EnterPortal { at } if at.y > 0.98))
     );
     assert_eq!(h.step(0, button(Button::Left, false)), Verdict::Swallow);
     assert_matches!(
         sent(&h.take()).as_slice(),
         [Control::Button {
+            visit: 1,
+            seq: 5,
             button: Button::Left,
             down: false,
             ..
@@ -1332,6 +1418,26 @@ fn coming_home_from_the_mac_tells_it_where_the_pointer_went() {
 }
 
 #[test]
+fn a_quick_return_does_not_report_the_pre_crossing_position_after_the_warp() {
+    let mut h = Harness::with_config(ControllerConfig {
+        push_distance: 0.0,
+        ..Default::default()
+    });
+    h.step(0, Event::YieldedTo(MAC));
+    h.step(1, local_at(1920.0, 2158.0, 0.0, 1.0));
+    h.take();
+    // The crossing movement falls within the report throttle interval.
+    h.step(1, local_at(1920.0, 2159.0, 0.0, 10.0));
+    h.step(1, captured(30.0, -30.0));
+    let actions = h.take();
+    let warp = released(&actions).unwrap();
+    assert_ne!(warp, Point::new(1920.0, 2159.0));
+    assert_eq!(reported_to(&actions, MAC), [warp]);
+    h.c.tick(h.now + REPORT_EVERY, &mut h.out);
+    assert!(h.take().is_empty());
+}
+
+#[test]
 fn reports_to_the_machine_taken_over_from_keep_pace_and_end_with_the_latest() {
     let mut h = Harness::new();
     h.step(0, Event::YieldedTo(MAC));
@@ -1354,10 +1460,12 @@ fn reports_to_the_machine_taken_over_from_keep_pace_and_end_with_the_latest() {
     h.c.tick(h.now, &mut h.out);
     assert_eq!(reported_to(&h.take(), MAC), [Point::new(-1961.0, 700.0)]);
     assert!(!h.c.report_waiting());
-    // If the Mac came across meanwhile, it knows where the pointer is: nothing is sent.
+    // If the Mac came across meanwhile, discard the pending report even
+    // if Windows took over from it again before the tick.
     h.step(1, local_at(-1900.0, 700.0, 1.0, 0.0));
     h.step(1, local_at(-1899.0, 700.0, 1.0, 0.0));
     h.step(0, Event::PeerEntered { peer: MAC, seq: 99 });
+    h.step(1, Event::YieldedTo(MAC));
     h.take();
     h.now += Duration::from_millis(20);
     h.c.tick(h.now, &mut h.out);
@@ -1385,15 +1493,22 @@ fn off_the_portal_or_after_showing_the_macs_pointer_this_machines_mouse_is_repor
 
 #[test]
 fn a_report_sent_before_the_mac_came_across_is_stale() {
-    let mut h = Harness::new();
-    h.step(0, Event::PeerEntered { peer: MAC, seq: 10 });
-    // Overtaken by its `Enter` on the way: the Mac's pointer isn't there any more.
-    h.step(8, mac_pointer(9, 300.0, 400.0));
-    assert!(h.take().is_empty());
-    assert_eq!(h.c.active_peer(), None);
-    // Sent after it came home.
-    h.step(8, mac_pointer(11, 300.0, 400.0));
-    assert_eq!(h.take(), [Action::Capture]);
+    for seq in [0, 10, u32::MAX] {
+        let mut h = Harness::new();
+        h.step(0, Event::PeerEntered { peer: MAC, seq });
+        // Overtaken by its `Enter` on the way: the Mac's pointer isn't there any more.
+        h.step(8, mac_pointer(seq.wrapping_sub(1), 300.0, 400.0));
+        assert!(h.take().is_empty());
+        assert_eq!(h.c.active_peer(), None);
+        // Sent after it came home. Even a duplicate with a different
+        // position must not change where the next takeover starts.
+        let next = seq.wrapping_add(1);
+        h.step(8, mac_pointer(next, 300.0, 400.0));
+        assert_eq!(h.take(), [Action::Capture]);
+        h.step(8, mac_pointer(next, 500.0, 600.0));
+        h.step(8, captured(15.0, 0.0));
+        assert_eq!(entered_at(&h.take()), Some(Point::new(300.0, 400.0)));
+    }
 }
 
 /// The Mac's view: the PC's three monitors above the MacBook, and the Mac's extra display
