@@ -170,6 +170,7 @@ pub(crate) async fn run(
     mut events: mpsc::UnboundedReceiver<SessionEvent>,
     mut commands: mpsc::UnboundedReceiver<RunCommand>,
     mut stop: oneshot::Receiver<()>,
+    audio: Option<&crate::audio::Worker>,
 ) -> Result<()> {
     platform::check_permissions()?;
     let mut screen_updates = ctx.engine.screen_updates();
@@ -575,6 +576,9 @@ pub(crate) async fn run(
                         peer_screens(&ctx, session.peer, &session.remote.screens);
                         session.send(Control::ControlMode(control_mode(&config)));
                         session.send(caps.announce());
+                        if let Some(worker) = audio {
+                            worker.connected(&session);
+                        }
                         sessions.write().unwrap().insert(machine, session.clone());
                         peers.insert(machine, Peer {
                             screens: session.remote.screens.clone(),
@@ -774,6 +778,10 @@ pub(crate) async fn run(
                 }
             }
         }
+    }
+    // Revoke capture before potentially slow device and storage teardown.
+    if let Some(worker) = audio {
+        worker.request_stop();
     }
     if let Some(v) = viewing {
         let peer = v.peer;

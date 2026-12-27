@@ -178,6 +178,36 @@ pub(super) fn device_uid(id: AudioObjectID) -> Result<String> {
     Ok(uid)
 }
 
+fn individual_output(class: AudioClassID, transport: u32) -> bool {
+    class != kAudioAggregateDeviceClassID
+        && transport != kAudioDeviceTransportTypeAggregate
+        && transport != kAudioDeviceTransportTypeVirtual
+}
+
+#[test]
+fn exclude_aggregate_multi_output_and_virtual_devices() {
+    assert!(!individual_output(
+        kAudioAggregateDeviceClassID,
+        kAudioDeviceTransportTypeUSB
+    ));
+    assert!(!individual_output(
+        kAudioDeviceClassID,
+        kAudioDeviceTransportTypeAggregate
+    ));
+    assert!(!individual_output(
+        kAudioDeviceClassID,
+        kAudioDeviceTransportTypeVirtual
+    ));
+    assert!(individual_output(
+        kAudioDeviceClassID,
+        kAudioDeviceTransportTypeBuiltIn
+    ));
+    assert!(individual_output(
+        kAudioDeviceClassID,
+        kAudioDeviceTransportTypeBluetooth
+    ));
+}
+
 fn output(device: AudioObjectID, default: AudioObjectID) -> Result<Option<Output>> {
     live(device)?;
     if ids(
@@ -187,6 +217,17 @@ fn output(device: AudioObjectID, default: AudioObjectID) -> Result<Option<Output
     )?
     .is_empty()
     {
+        return Ok(None);
+    }
+    // Multi-output devices can also play through an unintended speaker.
+    // SAFETY: Class and TransportType are global UInt32 properties.
+    let (class, transport) = unsafe {
+        (
+            read(device, kAudioObjectPropertyClass, None)?,
+            read(device, kAudioDevicePropertyTransportType, None)?,
+        )
+    };
+    if !individual_output(class, transport) {
         return Ok(None);
     }
     Ok(Some(Output {

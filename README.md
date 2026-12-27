@@ -47,6 +47,8 @@ Finally, on both machines:
 legato run      # start sharing; Ctrl+C to stop
 ```
 
+Development builds also support [opt-in audio mirroring](https://github.com/tvolk131/legato/blob/main/docs/audio.md) from the CLI. Choose the speaker or headphones on the computer that owns them. Other computers keep playing their sound locally. Both ends must opt in for that run.
+
 To build the app and CLI from source on a supported OS, install Rust 1.99+ and native build tools (Xcode command-line tools on Mac; MSVC C++ tools and Windows SDK on Windows), then run:
 
 ```sh

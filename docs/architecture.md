@@ -21,6 +21,7 @@ Windows; the opposite direction and Linux are outside the supported scope.
 | `legato-macos` | macOS display enumeration, event-tap capture, injection, permissions, Caps Lock |
 | `legato-windows` | Windows display enumeration, hooks, injection, drag capture, Caps Lock |
 | `legato-screen` | Mac virtual display/capture/H.264 encoding; Windows decoding; cursor classification |
+| `legato-audio` | Native system playback capture, selected-output rendering, Opus and clock correction |
 | `legato-engine` | Shared application engine, settings, input routing, clipboard, files, streaming lifecycle |
 | `legato-app` | Windows Iced/iced-m3 tray UI, display viewer and crash recovery (it also builds on Mac for development) |
 | `legato-swift-bridge` | C ABI and JSON contract linking the engine into the SwiftUI Mac app in `native/macos` |
@@ -247,3 +248,16 @@ wrapping little-endian `u32` sequence number and 1 to 1,000 bytes of Opus
 reserve 4 KiB of the 8 KiB QUIC datagram queue for input. Each connection has
 a separate 12-packet audio inbox, dropping oldest first. Control overflow
 fails the audio route. Audio never goes through the pointer event queue.
+
+The [audio route](audio.md) lives for one explicit sharing run. A dedicated
+thread owns the native handles, encoder, per-source players and output mix.
+Device callbacks use preallocated, wait-free single-producer/single-consumer
+PCM queues and wake the worker. The output callback sets the mix clock.
+The worker drops stale capture blocks on overflow
+and refills playback based on current demand. It closes the selected output
+when the last source leaves. Removing an audible contributor invalidates queued
+samples from the previous mix. A new connection needs a fresh offer and acceptance.
+Stopping revokes the run immediately. If native startup or teardown blocks for
+more than 500 ms, the worker retains its own handles until the OS returns.
+An activation that finishes after cancellation cannot start sending audio.
+See the [codec and jitter buffer](audio-streaming.md) for timing details.

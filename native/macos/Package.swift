@@ -8,7 +8,7 @@ import PackageDescription
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 let libraryPath = ProcessInfo.processInfo.environment["LEGATO_BRIDGE_LIB_DIR"] ?? root.appendingPathComponent("target/debug").path
 // Frameworks the engine's macOS crates use.
-let frameworks = ["AVFoundation", "AppKit", "ApplicationServices", "CoreAudio", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "IOKit", "Metal", "ScreenCaptureKit", "Security", "SystemConfiguration", "UniformTypeIdentifiers", "VideoToolbox"]
+let frameworks = ["AVFoundation", "AppKit", "ApplicationServices", "AudioToolbox", "CoreAudio", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "IOKit", "Metal", "ScreenCaptureKit", "Security", "SystemConfiguration", "UniformTypeIdentifiers", "VideoToolbox"]
 
 let package = Package(
     name: "LegatoMac",
