@@ -641,6 +641,15 @@ struct PanelWatch<T> {
 }
 
 impl<T: Clone + Send + Sync + 'static> PanelWatch<T> {
+    #[allow(
+        clippy::redundant_closure,
+        reason = "Rust 1.99 requires a Rust closure to call an extern C function as Fn()"
+    )]
+    fn observe(updates: watch::Receiver<T>, observer: Option<extern "C" fn()>) -> Option<Self> {
+        let notify = observer?;
+        Some(Self::new(updates, move || notify()))
+    }
+
     fn new(mut updates: watch::Receiver<T>, notify: impl Fn() + Send + 'static) -> Self {
         let latest = updates.clone();
         let pending = Arc::new(AtomicBool::new(false));
@@ -681,8 +690,7 @@ impl<T> Drop for PanelWatch<T> {
 pub extern "C" fn legato_watch_audio(observer: Option<extern "C" fn()>) {
     let _ = catch_unwind(|| {
         if let Some(b) = lock(&BRIDGE).as_mut() {
-            b.audio =
-                observer.map(|notify| PanelWatch::new(b.engine.audio_updates(), move || notify()));
+            b.audio = PanelWatch::observe(b.engine.audio_updates(), observer);
         }
     });
 }
@@ -699,8 +707,7 @@ pub extern "C" fn legato_audio_snapshot() -> *mut c_char {
 pub extern "C" fn legato_watch_diagnostics(observer: Option<extern "C" fn()>) {
     let _ = catch_unwind(|| {
         if let Some(b) = lock(&BRIDGE).as_mut() {
-            b.diagnostics = observer
-                .map(|notify| PanelWatch::new(b.engine.diagnostics_updates(), move || notify()));
+            b.diagnostics = PanelWatch::observe(b.engine.diagnostics_updates(), observer);
         }
     });
 }
