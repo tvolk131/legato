@@ -540,7 +540,7 @@ impl Model {
                     0,
                     Speaker {
                         id: format!("{DEVICE}{device}"),
-                        name: format!("{name} · {} (unavailable)", settings.device_name),
+                        name: format!("{name} · {}", settings.device_name),
                         remote: false,
                         available: false,
                     },

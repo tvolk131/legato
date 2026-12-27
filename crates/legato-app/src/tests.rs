@@ -1362,11 +1362,11 @@ fn diagnostics_groups_metrics_and_reports_the_saved_path_or_error() {
 
     let mut m = model(Page::Diagnostics);
     m.diagnostics.metrics = [
-        ("Connection", "Tommy's MacBook Pro", "Direct · 2 ms"),
-        ("Audio", "Buffer", "36 ms · target 40 ms"),
-        ("Connection", "Sharing", "On"),
-        ("Audio", "Dropped packets", "0"),
-        ("Display", "Decoder", "Hardware"),
+        ("Connection 1", "Path", "Direct"),
+        ("Playback 1", "Buffer / target", "30 / 40 ms"),
+        ("Connection 1", "Round trip", "2.00 ms"),
+        ("Playback 1", "Late / dropped", "1 / 0"),
+        ("Display", "Stream", "3840×2160 · 59.8 fps"),
     ]
     .map(|(section, label, value)| Metric {
         section: section.into(),
@@ -1374,19 +1374,19 @@ fn diagnostics_groups_metrics_and_reports_the_saved_path_or_error() {
         value: value.into(),
     })
     .into();
-    let path = r"C:\Users\tommy\AppData\Roaming\Legato\diagnostics\legato-2026-12-26.json";
+    let path = r"C:\Users\tommy\Downloads\Legato-diagnostics-a3Yz12.json";
     m.report = Report::Saved(path.into());
     let mut ui = sized_simulator((920.0, 640.0), crate::view::root(&m));
     snapshot(&mut ui, "diagnostics");
     assert!(ui.find(format!("Saved to {path}").as_str()).is_ok());
     let mut y = 0.;
     for label in [
-        "Connection",
-        "Direct · 2 ms",
-        "On",
-        "Buffer",
-        "Dropped packets",
-        "Decoder",
+        "Connection 1",
+        "Direct",
+        "2.00 ms",
+        "Buffer / target",
+        "Late / dropped",
+        "Stream",
     ] {
         let row = ui.find(label).unwrap().bounds();
         assert!(row.y > y, "{label} out of order");

@@ -360,8 +360,9 @@ impl App {
                 } else {
                     self.start_sharing()
                 };
-                // Populate the native picker once, including on tray-only launches.
-                if self.tray.is_some() {
+                // The sharing worker enumerates speakers at startup. Populate
+                // the tray directly when there's no sharing run yet.
+                if self.tray.is_some() && self.model.paired.is_empty() {
                     return Task::batch([startup, self.audio_command(Command::Refresh)]);
                 }
                 return startup;
