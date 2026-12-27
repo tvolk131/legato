@@ -62,6 +62,10 @@ impl Control {
             Self::ControlMode(mode) => header.frame(8, mode),
             Self::Screens(screens) => header.frame(1, screens),
             Self::Placement { offset } => header.frame(2, offset),
+            Self::Audio(Signal::Output(label)) => {
+                check_label(label)?;
+                header.frame(5, label)
+            }
             Self::Audio(Signal::Offer(id)) => header.frame(1, id),
             Self::Audio(Signal::Accept(id)) => header.frame(2, id),
             Self::Audio(Signal::Started(id)) => header.frame(3, id),
@@ -151,6 +155,14 @@ impl Control {
             (LAYOUT, 2) => Self::Placement {
                 offset: fields(body)?,
             },
+            (AUDIO, 5) => {
+                if body.len() > crate::audio::MAX_LABEL_BYTES + 3 {
+                    return Err(DecodeError::Control("oversized audio output"));
+                }
+                let label = fields(body)?;
+                check_label(&label)?;
+                Self::Audio(Signal::Output(label))
+            }
             (AUDIO, 1) => Self::Audio(Signal::Offer(fields(body)?)),
             (AUDIO, 2) => Self::Audio(Signal::Accept(fields(body)?)),
             (AUDIO, 3) => Self::Audio(Signal::Started(fields(body)?)),
@@ -222,6 +234,17 @@ impl Header {
         frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
         Ok(frame)
     }
+}
+
+fn check_label(label: &Option<String>) -> Result<(), DecodeError> {
+    if let Some(s) = label
+        && (s.trim().is_empty()
+            || s.len() > crate::audio::MAX_LABEL_BYTES
+            || s.contains(char::is_control))
+    {
+        return Err(DecodeError::Control("invalid audio output name"));
+    }
+    Ok(())
 }
 
 fn fields<T: DeserializeOwned>(body: &[u8]) -> Result<T, DecodeError> {

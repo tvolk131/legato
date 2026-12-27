@@ -124,6 +124,7 @@ impl Drop for TestStream {
 
 // These simulated devices are exclusive to the end-to-end test below.
 struct Synthetic;
+static DEVICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static CAPTURING: AtomicUsize = AtomicUsize::new(0);
 static UNPLUGGED: AtomicBool = AtomicBool::new(false);
 static OUTPUT_OPENS: AtomicUsize = AtomicUsize::new(0);
@@ -134,7 +135,18 @@ impl AudioBackend for Synthetic {
     type Playback = TestStream;
 
     fn outputs() -> Result<Vec<Output>> {
-        unreachable!()
+        Ok(vec![
+            Output {
+                id: "headset-uid".into(),
+                name: "Headphones".into(),
+                is_default: false,
+            },
+            Output {
+                id: "usb-id".into(),
+                name: "Studio".into(),
+                is_default: true,
+            },
+        ])
     }
 
     fn capture(
@@ -143,7 +155,7 @@ impl AudioBackend for Synthetic {
     ) -> Result<TestStream> {
         ensure!(mode == CaptureMode::Mirror);
         ensure!(
-            OUTPUT_OPENS.load(Ordering::Acquire) == 1,
+            OUTPUT_OPENS.load(Ordering::Acquire) >= 1,
             "captured before output consent"
         );
         CAPTURING.fetch_add(1, Ordering::AcqRel);
@@ -170,7 +182,7 @@ impl AudioBackend for Synthetic {
         id: &str,
         mut render: impl FnMut(&mut [Frame], u32) + Send + 'static,
     ) -> Result<TestStream> {
-        ensure!(id == "headset-uid", "wrong output");
+        ensure!(matches!(id, "headset-uid" | "usb-id"), "wrong output");
         OUTPUT_OPENS.fetch_add(1, Ordering::Release);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
@@ -196,6 +208,8 @@ impl AudioBackend for Synthetic {
 
 #[tokio::test]
 async fn resampled_opus_reaches_the_selected_output_and_unplug_stops_capture() -> Result<()> {
+    let _devices = DEVICES.lock().await;
+    reset_devices();
     let (_dir, sink_node, [p, q]) = network().await?;
     let (status, mut events) = broadcast::channel(16);
     let from = Route::MirrorTo(sink_node.id());
@@ -426,6 +440,10 @@ async fn stopping_does_not_wait_for_a_permission_prompt_or_publish_late_audio() 
     let (status, _) = broadcast::channel(8);
     let source = Worker::spawn::<Delayed>(Route::MirrorTo(sink.id()), status)?;
     source.connected(&p.outgoing);
+    assert!(
+        p.incoming
+            .send(Control::Audio(Signal::Output(Some("Speakers".into()))))
+    );
     let inbox = p.incoming.audio().unwrap();
     let next = || async {
         loop {
@@ -517,7 +535,7 @@ async fn a_silent_peer_timing_out_keeps_the_other_sources_queued_samples() -> Re
     router.links.get_mut(&a.source.id()).unwrap().phase = Phase::Playing(Box::new(Playout::new()?));
     router.links.get_mut(&b.source.id()).unwrap().deadline = Instant::now();
     let stop = AtomicBool::new(false);
-    let mut output = OutputDevice::<Manual>::open("speaker", None, &stop)?;
+    let mut output = OutputDevice::<Manual>::open("speaker", None, || false)?;
     // A recognisable block already mixed for A. No codec timing or sleeps.
     output.playback.fill(|frames, _| {
         frames.fill([0.25, -0.25]);
@@ -543,6 +561,300 @@ async fn a_silent_peer_timing_out_keeps_the_other_sources_queued_samples() -> Re
     drop(router);
     a.source.shutdown().await;
     b.source.shutdown().await;
+    sink.shutdown().await;
+    Ok(())
+}
+
+fn reset_devices() {
+    UNPLUGGED.store(false, Ordering::Release);
+    OUTPUT_OPENS.store(0, Ordering::Release);
+    AUDIBLE_FRAMES.store(0, Ordering::Release);
+    assert_eq!(CAPTURING.load(Ordering::Acquire), 0);
+}
+
+async fn until(condition: impl Fn() -> bool) -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_approval_switch_mute_and_revoke_use_one_input_session() -> Result<()> {
+    let _devices = DEVICES.lock().await;
+    reset_devices();
+    let (_dir, sink, [p]) = network().await?;
+    let (status, mut events) = broadcast::channel(16);
+    let pc_state = tokio::sync::watch::Sender::default();
+    let mac_state = tokio::sync::watch::Sender::default();
+    let pc = Panel::new(&p.source, pc_state.clone());
+    let mac = Panel::new(&sink, mac_state.clone());
+    let source = Worker::launch::<Synthetic>(
+        panel::Selection::default(),
+        Some(pc.clone()),
+        status.clone(),
+    )?;
+    let output =
+        Worker::launch::<Synthetic>(panel::Selection::default(), Some(mac.clone()), status)?;
+    source.connected(&p.outgoing);
+    output.connected(&p.incoming);
+    until(|| mac_state.borrow().outputs.len() == 3 && pc_state.borrow().outputs.len() == 3).await?;
+    let destination = pc_state.borrow().outputs[2].id.clone();
+    pc.edit(Command::Select { id: destination }, None)?;
+    let first = mac_state.borrow().outputs[0].id.clone();
+    mac.edit(Command::Select { id: first }, None)?;
+    let input = mac_state.borrow().sources[0].id.clone();
+    assert!(mac.selection.borrow().route.is_none());
+    assert!(
+        pc_state.borrow().outputs[2]
+            .name
+            .contains("Awaiting approval")
+    );
+    assert_eq!(CAPTURING.load(Ordering::Acquire), 0);
+    mac.edit(
+        Command::Enable {
+            id: input.clone(),
+            enabled: true,
+        },
+        None,
+    )?;
+    until(|| mac_state.borrow().sources[0].level > 0 && pc_state.borrow().sources[0].level > 0)
+        .await
+        .context("desktop meters did not start")?;
+    assert!(pc_state.borrow().outputs[2].name.contains("Headphones"));
+    assert!(!pc_state.borrow().outputs[2].name.contains("headset-uid"));
+    mac.edit(
+        Command::Volume {
+            id: input.clone(),
+            volume: 33,
+        },
+        None,
+    )?;
+    mac.edit(
+        Command::Mute {
+            id: input.clone(),
+            muted: true,
+        },
+        None,
+    )?;
+    until(|| {
+        let state = mac_state.borrow();
+        let row = &state.sources[0];
+        row.level == 0 && row.active && row.stats.as_ref().is_some_and(|s| s.decoded > 0)
+    })
+    .await
+    .context("mute did not drain")?;
+    mac.edit(
+        Command::Mute {
+            id: input.clone(),
+            muted: false,
+        },
+        None,
+    )?;
+    until(|| mac_state.borrow().sources[0].level > 0).await?;
+    assert_eq!(mac_state.borrow().sources[0].volume, 33);
+    assert_eq!(OUTPUT_OPENS.load(Ordering::Acquire), 1);
+    let second = mac_state.borrow().outputs[1].id.clone();
+    mac.edit(Command::Select { id: second }, None)?;
+    until(|| {
+        OUTPUT_OPENS.load(Ordering::Acquire) == 2
+            && pc_state.borrow().outputs[2].name.contains("Studio")
+            && mac_state.borrow().sources[0].level > 0
+    })
+    .await
+    .context("switch did not resume")?;
+    assert_eq!(mac_state.borrow().sources[0].volume, 33);
+    let local = pc_state.borrow().sources[0].id.clone();
+    pc.edit(
+        Command::Mute {
+            id: local.clone(),
+            muted: true,
+        },
+        None,
+    )?;
+    until(|| CAPTURING.load(Ordering::Acquire) == 0).await?;
+    pc.edit(
+        Command::Mute {
+            id: local,
+            muted: false,
+        },
+        None,
+    )?;
+    until(|| CAPTURING.load(Ordering::Acquire) == 1)
+        .await
+        .context("unmute did not resume")?;
+    mac.edit(
+        Command::Enable {
+            id: input.clone(),
+            enabled: false,
+        },
+        None,
+    )?;
+    until(|| {
+        CAPTURING.load(Ordering::Acquire) == 0
+            && pc_state.borrow().outputs[2]
+                .name
+                .contains("Awaiting approval")
+    })
+    .await?;
+    mac.edit(
+        Command::Enable {
+            id: input,
+            enabled: true,
+        },
+        None,
+    )?;
+    until(|| CAPTURING.load(Ordering::Acquire) == 1).await?;
+    pc.edit(Command::Off, None)?;
+    until(|| CAPTURING.load(Ordering::Acquire) == 0).await?;
+    assert!(!p.incoming.is_closed() && !p.outgoing.is_closed());
+    assert!(events.try_recv().is_err());
+    source.shutdown().await?;
+    output.shutdown().await?;
+    p.source.shutdown().await;
+    sink.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remembering_audio_is_opt_in_and_bound_to_the_exact_pairing() -> Result<()> {
+    let (_dir, sink, [p]) = network().await?;
+    let state = tokio::sync::watch::Sender::default();
+    let panel = Panel::new(&sink, state.clone());
+    let file = sink.store().dir().join("audio.json");
+    panel.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
+    let first = state.borrow().outputs[0].id.clone();
+    panel.edit(Command::Select { id: first.clone() }, None)?;
+    let peer = state.borrow().sources[0].id.clone();
+    let local = state.borrow().sources[1].id.clone();
+    let allow = Command::Enable {
+        id: peer.clone(),
+        enabled: true,
+    };
+    panel.edit(allow.clone(), None)?;
+    panel.edit(
+        Command::Enable {
+            id: local.clone(),
+            enabled: true,
+        },
+        None,
+    )?;
+    panel.edit(
+        Command::Volume {
+            id: peer.clone(),
+            volume: 75,
+        },
+        None,
+    )?;
+    assert!(
+        panel
+            .edit(
+                Command::Volume {
+                    id: peer.clone(),
+                    volume: 101
+                },
+                None
+            )
+            .is_err()
+    );
+    assert!(!file.exists());
+    panel.edit(Command::Remember { remember: true }, None)?;
+    assert!(file.is_file());
+    panel.stop();
+    let restored = Panel::new(&sink, state.clone());
+    assert_eq!(state.borrow().selected.as_ref(), Some(&first));
+    assert!(
+        restored.selection.borrow().route.is_none(),
+        "missing speaker cannot fall back"
+    );
+    restored.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
+    let Some(Route::Output {
+        id,
+        sources,
+        local_gain,
+    }) = restored.selection.borrow().route.clone()
+    else {
+        panic!("missing saved route")
+    };
+    assert_eq!(id, "headset-uid");
+    assert_eq!(sources.get(&p.source.id()), Some(&0.75));
+    assert_eq!(local_gain, Some(1.));
+    let second = state.borrow().outputs[1].id.clone();
+    restored.edit(Command::Select { id: second }, None)?;
+    assert_eq!(state.borrow().sources.len(), 1);
+    assert!(
+        restored
+            .edit(
+                Command::Enable {
+                    id: local,
+                    enabled: true
+                },
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(state.borrow().sources[0].volume, 75);
+    sink.unpair(&p.source.id())?;
+    sink.store()
+        .add_peer(p.source.id(), "PC0".into(), Os::Windows)?;
+    assert!(restored.edit(allow, None).is_err(), "stale UI key accepted");
+    let replaced = Panel::new(&sink, state.clone());
+    replaced.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
+    assert_ne!(state.borrow().sources[0].id, peer);
+    assert!(!state.borrow().sources[0].enabled);
+    assert!(replaced.selection.borrow().route.is_none());
+    replaced.edit(Command::Off, None)?;
+    assert!(!file.exists());
+    assert!(state.borrow().selected.is_none());
+    std::fs::write(&file, b"broken")?;
+    let _invalid = Panel::new(&sink, state.clone());
+    assert!(state.borrow().selected.is_none());
+    p.source.shutdown().await;
+    sink.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_roles_and_stopping_clear_temporary_approvals() -> Result<()> {
+    let (_dir, sink, [p]) = network().await?;
+    let state = tokio::sync::watch::Sender::default();
+    let panel = Panel::new(&sink, state.clone());
+    panel.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
+    let speaker = state.borrow().outputs[0].id.clone();
+    let remote = state.borrow().outputs[2].id.clone();
+    panel.edit(
+        Command::Select {
+            id: speaker.clone(),
+        },
+        None,
+    )?;
+    panel.edit(
+        Command::Enable {
+            id: remote.clone(),
+            enabled: true,
+        },
+        None,
+    )?;
+    panel.edit(Command::Remember { remember: true }, None)?;
+    panel.edit(Command::Select { id: remote.clone() }, None)?;
+    assert!(!state.borrow().remember);
+    assert!(!sink.store().dir().join("audio.json").exists());
+    assert_eq!(
+        panel.selection.borrow().route,
+        Some(Route::MirrorTo(p.source.id()))
+    );
+    panel.edit(Command::Select { id: speaker }, None)?;
+    assert!(panel.selection.borrow().route.is_none());
+    assert!(state.borrow().sources.iter().all(|s| !s.enabled));
+    panel.edit(Command::Select { id: remote }, None)?;
+    let selection = panel.selection.borrow().clone();
+    panel.stop();
+    assert!(selection.cancelled.load(Ordering::Acquire));
+    assert!(state.borrow().selected.is_none());
+    p.source.shutdown().await;
     sink.shutdown().await;
     Ok(())
 }

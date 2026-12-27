@@ -1,17 +1,21 @@
-//! Audio v1 carries one 10 ms, 48 kHz stereo Opus frame per QUIC datagram.
+//! Audio v2 carries one 10 ms, 48 kHz stereo Opus frame per QUIC datagram.
 //! Stream IDs are scoped to one authenticated connection. Output device IDs
 //! and gain settings stay on the receiving machine.
 
 use std::num::NonZeroU64;
 
+pub const MAX_LABEL_BYTES: usize = 192;
 pub const TAG: u8 = 0xa1;
 pub const MAX_PACKET_BYTES: usize = 1000;
 pub const HEADER_LEN: usize = 1 + 8 + 4;
 
 /// Reliable signaling. A source cannot open capture until the output owner
 /// accepts its offer. Either party can stop the stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
+    /// Only to approved sources. None withdraws approval. A fresh Some
+    /// allows a new offer, including after a change of output.
+    Output(Option<String>),
     Offer(NonZeroU64),
     Accept(NonZeroU64),
     Started(NonZeroU64),
@@ -88,6 +92,48 @@ mod tests {
     }
 
     #[test]
+    fn output_approval_is_bounded_and_requires_audio_v2() {
+        let agreed =
+            Negotiated::negotiate(&postcard::to_stdvec(&features::offer(true)).unwrap()).unwrap();
+        let mut old = features::offer(true);
+        let v = old
+            .iter_mut()
+            .find(|v| v.feature == features::AUDIO)
+            .unwrap();
+        v.min = 1;
+        v.max = 1;
+        let legacy = Negotiated::negotiate(&postcard::to_stdvec(&old).unwrap()).unwrap();
+        for value in [
+            None,
+            Some("Studio".into()),
+            Some("é".repeat(MAX_LABEL_BYTES / 2)),
+        ] {
+            let msg = Control::Audio(Signal::Output(value));
+            let frame = msg.encode(agreed).unwrap();
+            assert_eq!(
+                Control::decode(&frame[4..], agreed).unwrap(),
+                Some(msg.clone())
+            );
+            assert_eq!(Control::decode(&frame[4..], legacy).unwrap(), None);
+            assert!(msg.encode(legacy).is_err());
+        }
+        for value in [
+            " ".into(),
+            "Bad\nname".into(),
+            "x".repeat(MAX_LABEL_BYTES + 1),
+        ] {
+            let mut frame = vec![6, 0, 2, 0, 5, 0];
+            frame.extend(postcard::to_stdvec(&Some(&value)).unwrap());
+            assert!(Control::decode(&frame, agreed).is_err());
+            assert!(
+                Control::Audio(Signal::Output(Some(value)))
+                    .encode(agreed)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn signaling_requires_a_mutual_offer_and_a_nonzero_stream() {
         let enabled = postcard::to_stdvec(&features::offer(true)).unwrap();
         let disabled = postcard::to_stdvec(&features::offer(false)).unwrap();
@@ -108,7 +154,7 @@ mod tests {
             let msg = Control::Audio(signal);
             assert!(msg.encode(local_only).is_err());
             let mut frame = msg.encode(both).unwrap();
-            assert_eq!(&frame[4..], &[6, 0, 1, 0, kind as u8 + 1, 0, 17]);
+            assert_eq!(&frame[4..], &[6, 0, 2, 0, kind as u8 + 1, 0, 17]);
             assert_eq!(Control::decode(&frame[4..], remote_only).unwrap(), None);
             assert_eq!(Control::decode(&frame[4..], both).unwrap(), Some(msg));
             frame[10] = 0;

@@ -57,12 +57,12 @@ screens, cursor shapes, and failed persistence. They do not run a previous-relea
 matrix or an injectable loss/reorder transport. Pairing has one-at-a-time gating
 and timeouts, not an attempt-rate limiter.
 
-Protocol 15 tests include a frozen protocol 13 greeting, input v2 negotiation,
+Protocol 16 tests include a frozen protocol 13 greeting, input v2 negotiation,
 rejection of input v1, bounded control frames and a loopback peer offering
 only input, layout and an unknown extension. The peer can exchange input but
 cannot use file, clipboard or video streams.
 Run `cargo test --locked -p legato-proto -p legato-net`. For a manual
-upgrade check, connect a paired alpha.35 device to a protocol 15 build, verify
+upgrade check, connect a paired 0.4.0-alpha.1 device to a protocol 16 build, verify
 the version mismatch, then upgrade the other device and reconnect without
 pairing again.
 
@@ -491,8 +491,10 @@ retention are listed there.
 The normal suite includes synthetic native callbacks, real Opus and paired
 iroh loopback sessions. Two simulated sources share one output. Stopping the
 first leaves the second audible, then simulated device loss stops capture
-without interrupting input. Other tests cover cancellation before startup and
-retired sessions. The focused command is
+without interrupting input. Desktop tests switch endpoints, check live levels,
+mute and reauthorize sources on the same connection. Persistence tests cover
+failed validation, replacement pairings and missing speakers. Other tests
+cover cancellation before startup and retired sessions. The focused command is
 `cargo test --locked -p legato-audio -p legato-engine -p legato-net -p legato-cli audio`.
 Run `cargo test --locked -p legato-audio` for all codec and device adapter tests.
 These tests do not use system audio. See the [two-computer audio checklist](docs/audio.md)

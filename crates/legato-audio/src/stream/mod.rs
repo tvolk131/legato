@@ -208,6 +208,7 @@ pub struct Playout {
     decoder: Decoder,
     jitter: Jitter,
     render: Option<Render>,
+    peak: f32,
 }
 
 impl Playout {
@@ -216,7 +217,13 @@ impl Playout {
             decoder: Decoder::new(RATE, &Mapping::family0(2)?)?,
             jitter: Jitter::new(),
             render: None,
+            peak: 0.,
         })
+    }
+
+    /// Highest absolute post-gain sample since the previous meter read.
+    pub fn take_peak(&mut self) -> f32 {
+        std::mem::take(&mut self.peak)
     }
 
     pub fn stats(&self) -> PlayoutStats {
@@ -254,8 +261,11 @@ impl Playout {
             if !render.pending.is_empty() {
                 let count = output.len().min(render.pending.len());
                 for (dest, source) in output.iter_mut().zip(&render.block[render.pending.clone()]) {
-                    dest[0] += source[0] * gain;
-                    dest[1] += source[1] * gain;
+                    let left = source[0] * gain;
+                    let right = source[1] * gain;
+                    self.peak = self.peak.max(left.abs()).max(right.abs());
+                    dest[0] += left;
+                    dest[1] += right;
                 }
                 render.pending.start += count;
                 output = &mut output[count..];

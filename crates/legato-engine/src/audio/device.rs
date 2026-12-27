@@ -28,6 +28,8 @@ pub(super) struct Capture<B: AudioBackend> {
     encoder: Encoder,
     next: u32,
     last: Option<Instant>,
+    pub gain: f32,
+    pub peak: f32,
 }
 
 impl<B: AudioBackend> Capture<B> {
@@ -64,6 +66,8 @@ impl<B: AudioBackend> Capture<B> {
             encoder,
             next: 0,
             last: None,
+            gain: 1.,
+            peak: 0.,
         })
     }
 
@@ -83,7 +87,9 @@ impl<B: AudioBackend> Capture<B> {
                 self.last = None;
                 break;
             }
-            let Ok(block) = self.input.pop() else { break };
+            let Ok(mut block) = self.input.pop() else {
+                break;
+            };
             // Process loopback can stop producing packets entirely during
             // silence. Don't splice pre-silence PCM into a new burst.
             let now = Instant::now();
@@ -93,6 +99,10 @@ impl<B: AudioBackend> Capture<B> {
                     self.encoder = Encoder::new()?;
                     self.next = self.next.wrapping_add((gap.as_millis() / 10) as u32);
                 }
+            }
+            for sample in block.frames[..block.used].as_flattened_mut() {
+                *sample *= self.gain;
+                self.peak = self.peak.max(sample.abs());
             }
             let mut result = Ok(());
             self.encoder

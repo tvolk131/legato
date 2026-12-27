@@ -40,6 +40,10 @@ pub struct PairedPeer {
     pub os: Os,
     /// Seconds since the Unix epoch.
     pub paired_at: u64,
+    /// Local pairing instance. Legacy entries have no token. A new pairing
+    /// must never inherit audio consent, even within the same second.
+    #[serde(default)]
+    pub pairing: Option<String>,
 }
 
 #[derive(Debug)]
@@ -111,6 +115,7 @@ impl Store {
             id,
             name,
             os,
+            pairing: Some(SecretKey::generate().public().to_string()),
             paired_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),

@@ -19,7 +19,7 @@ mod control;
 pub mod features;
 
 /// Bumped on incompatible wire changes.
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 
 /// ALPN for the input-sharing session. Only paired peers may use it.
 pub const SESSION_ALPN: &[u8] = b"legato/1";
@@ -677,14 +677,14 @@ mod tests {
     }
 
     #[test]
-    fn frozen_v13_greeting_and_v15_control_headers() {
+    fn frozen_v13_greeting_and_v16_control_headers() {
         // Protocol 13 Control::Hello with empty names and no displays, scale 1.
         let bytes = [0, 13, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 240, 63];
         let Greeting::Hello(mut old) = decode_frame(&bytes).unwrap();
         assert_eq!((old.protocol, old.os), (13, Os::Windows));
         old.protocol = PROTOCOL_VERSION;
         let frame = encode_frame(&Greeting::Hello(old));
-        assert_eq!(&frame[4..6], &[0, 15]);
+        assert_eq!(&frame[4..6], &[0, 16]);
         assert_eq!(&frame[6..], &bytes[2..]);
         assert_eq!(
             Control::Leave.encode(agreed()).unwrap(),
