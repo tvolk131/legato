@@ -37,8 +37,8 @@ pub mod store;
 pub use iroh::EndpointId;
 pub use pairing::{PairAttempt, PairOutcome, PeerInfo};
 pub use session::{
-    IncomingFile, IncomingVideo, PathKind, PeerIssue, Session, SessionEvent, VideoFrame,
-    VideoSender,
+    AudioOffer, IncomingFile, IncomingVideo, PathKind, PeerIssue, Session, SessionEvent,
+    VideoFrame, VideoSender,
 };
 pub use store::{PairedPeer, Store};
 
@@ -337,7 +337,7 @@ impl Net {
         &self,
         hello: legato_proto::Hello,
     ) -> mpsc::UnboundedReceiver<SessionEvent> {
-        self.start_sessions_with_audio(hello, HashSet::new())
+        self.start_sessions_with_audio(hello, AudioOffer::Only(HashSet::new()))
     }
 
     /// Advertise optional audio signaling support only to the selected
@@ -345,13 +345,13 @@ impl Net {
     pub fn start_sessions_with_audio(
         &self,
         hello: legato_proto::Hello,
-        audio_peers: HashSet<EndpointId>,
+        audio_offer: AudioOffer,
     ) -> mpsc::UnboundedReceiver<SessionEvent> {
         session::start(
             self.shared.clone(),
             self.endpoint.clone(),
             hello,
-            audio_peers,
+            audio_offer,
         )
     }
 

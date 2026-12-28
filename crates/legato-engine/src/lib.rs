@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use legato_net::{EndpointId, Net, NetConfig, PathKind};
+use legato_net::{AudioOffer, EndpointId, Net, NetConfig, PathKind};
 use legato_proto::{Os, Screens};
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -384,15 +384,6 @@ impl Engine {
         }
     }
 
-    /// Restarts sharing if it's running, e.g. so newly paired peers are included.
-    pub async fn restart_sharing(self: &Arc<Self>) -> Result<()> {
-        if self.is_sharing() {
-            self.stop_sharing().await;
-            self.start_sharing()?;
-        }
-        Ok(())
-    }
-
     async fn share(
         self: &Arc<Self>,
         stop: oneshot::Receiver<()>,
@@ -409,9 +400,9 @@ impl Engine {
         };
         // Desktop peers negotiate the ability to change routes on the live
         // connection. No output name or audio is sent by negotiation.
-        let (audio_peers, worker) = if desktop {
+        let (audio_offer, worker) = if desktop {
             (
-                self.net.store().peer_ids(),
+                AudioOffer::AllPaired,
                 Some(audio::Worker::desktop(
                     self.audio.clone(),
                     self.status.clone(),
@@ -419,13 +410,13 @@ impl Engine {
             )
         } else {
             (
-                route.as_ref().map(audio::Route::peers).unwrap_or_default(),
+                AudioOffer::Only(route.as_ref().map(audio::Route::peers).unwrap_or_default()),
                 route
                     .map(|route| audio::Worker::start(route, self.status.clone()))
                     .transpose()?,
             )
         };
-        let events = self.net.start_sessions_with_audio(hello, audio_peers);
+        let events = self.net.start_sessions_with_audio(hello, audio_offer);
         let ctx = Ctx {
             engine: self.clone(),
             config: self.config.subscribe(),

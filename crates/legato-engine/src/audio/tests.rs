@@ -64,7 +64,7 @@ async fn network<const N: usize>() -> Result<(tempfile::TempDir, Net, [Source; N
                     native_per_desk: 1.,
                 },
             },
-            peers,
+            legato_net::AudioOffer::Only(peers),
         )
     };
     let mut nodes = Vec::new();
