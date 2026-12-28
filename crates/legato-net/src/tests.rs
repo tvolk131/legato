@@ -1689,6 +1689,31 @@ fn relay_drops_are_only_warned_about_when_they_last() {
 }
 
 #[tokio::test]
+async fn desktop_offers_audio_to_live_pairings_without_restarting_other_sessions() {
+    let desktop = |n: &Net| n.start_sessions_with_audio(hello(n), AudioOffer::AllPaired);
+    let a = node("desktop", Os::MacOs).await;
+    let b = node("first", Os::Windows).await;
+    let c = node("later", Os::Windows).await;
+    pair(&a, &b, true, true).await;
+    a.remember(b.addr());
+    b.remember(a.addr());
+    let mut ae = desktop(&a);
+    let mut be = desktop(&b);
+    let first = next_connected(&mut ae).await;
+    assert!(next_connected(&mut be).await.audio().is_some());
+
+    pair(&a, &c, true, true).await;
+    let mut ce = desktop(&c);
+    a.remember(c.addr());
+    c.remember(a.addr());
+    assert!(next_connected(&mut ce).await.audio().is_some());
+    let later = next_connected(&mut ae).await;
+    assert_eq!(later.peer, c.id());
+    assert!(later.audio().is_some());
+    assert!(first.is_active());
+}
+
+#[tokio::test]
 async fn only_mutually_selected_peers_can_exchange_audio_alongside_input() {
     use legato_proto::audio::{Header, Signal};
     use std::num::NonZeroU64;
@@ -1702,9 +1727,9 @@ async fn only_mutually_selected_peers_can_exchange_audio_alongside_input() {
         peer.remember(b.addr());
         b.remember(peer.addr());
     }
-    let mut ae = a.start_sessions_with_audio(hello(&a), HashSet::from([b.id()]));
-    let mut be = b.start_sessions_with_audio(hello(&b), HashSet::from([a.id()]));
-    let mut ce = c.start_sessions_with_audio(hello(&c), HashSet::from([b.id()]));
+    let mut ae = a.start_sessions_with_audio(hello(&a), AudioOffer::Only(HashSet::from([b.id()])));
+    let mut be = b.start_sessions_with_audio(hello(&b), AudioOffer::Only(HashSet::from([a.id()])));
+    let mut ce = c.start_sessions_with_audio(hello(&c), AudioOffer::Only(HashSet::from([b.id()])));
     let ab = next_connected(&mut ae).await;
     let cb = next_connected(&mut ce).await;
     let mut ba = next_connected(&mut be).await;

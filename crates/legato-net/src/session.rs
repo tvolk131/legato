@@ -723,11 +723,28 @@ impl ClipboardOrder {
     }
 }
 
+/// Which paired peers may negotiate audio signaling. This does not authorize
+/// capture or playback. Desktop routes can change on any live connection.
+#[derive(Debug)]
+pub enum AudioOffer {
+    AllPaired,
+    Only(HashSet<EndpointId>),
+}
+
+impl AudioOffer {
+    fn includes(&self, peer: &EndpointId) -> bool {
+        match self {
+            Self::AllPaired => true,
+            Self::Only(peers) => peers.contains(peer),
+        }
+    }
+}
+
 /// Session state while sessions are running.
 #[derive(Debug)]
 pub(crate) struct Hub {
     hello: Hello,
-    audio_peers: HashSet<EndpointId>,
+    audio_offer: AudioOffer,
     pub(crate) clipboard: Arc<ClipboardOrder>,
     events: mpsc::UnboundedSender<SessionEvent>,
     pub(crate) active: HashMap<EndpointId, Arc<Session>>,
@@ -779,7 +796,9 @@ impl Hub {
     pub(crate) fn unpair(&mut self, peer: &EndpointId) {
         self.attempts.remove(peer);
         self.issues.remove(peer);
-        self.audio_peers.remove(peer);
+        if let AudioOffer::Only(peers) = &mut self.audio_offer {
+            peers.remove(peer);
+        }
         if let Some(session) = self.active.remove(peer) {
             session.close_with(crate::NOT_PAIRED_CODE, b"unpaired");
             // Report the disconnect here before aborting any dialer task (which runs
@@ -819,7 +838,7 @@ pub(crate) fn start(
     shared: Arc<Shared>,
     endpoint: Endpoint,
     hello: Hello,
-    audio_peers: HashSet<EndpointId>,
+    audio_offer: AudioOffer,
 ) -> mpsc::UnboundedReceiver<SessionEvent> {
     let (events, rx) = mpsc::unbounded_channel();
     let own = endpoint.id();
@@ -833,7 +852,7 @@ pub(crate) fn start(
         .collect();
     let old = sessions.replace(Hub {
         hello,
-        audio_peers,
+        audio_offer,
         events,
         active: HashMap::new(),
         clipboard: Arc::default(),
@@ -966,7 +985,7 @@ impl Attempt {
         let token = Arc::new(());
         hub.attempts.insert(peer, token.clone());
         Ok(Self {
-            audio: hub.audio_peers.contains(&peer),
+            audio: hub.audio_offer.includes(&peer),
             hello: hub.hello.clone(),
             token,
             clipboard: hub.clipboard.clone(),
@@ -1144,7 +1163,7 @@ async fn run(
             conn.close(crate::NOT_PAIRED_CODE.into(), b"unpaired");
             bail!("{} was unpaired during the handshake", peer.fmt_short());
         }
-        if audio.is_some() && !hub.audio_peers.contains(&peer) {
+        if audio.is_some() && !hub.audio_offer.includes(&peer) {
             conn.close(0u32.into(), b"audio selection changed");
             bail!("audio selection changed during the handshake");
         }
