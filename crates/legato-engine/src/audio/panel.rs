@@ -266,8 +266,13 @@ impl Panel {
             state,
             selection: watch::Sender::default(),
         });
-        panel.publish(&mut panel.model.lock().unwrap());
+        panel.pairings_changed();
         panel
+    }
+
+    /// Refresh approvals even when the mixer is idle and there are no meter reports.
+    pub(crate) fn pairings_changed(&self) {
+        self.publish(&mut self.model.lock().unwrap());
     }
 
     pub(super) fn start(&self, worker: thread::Thread, devices: Result<Vec<Output>>) {

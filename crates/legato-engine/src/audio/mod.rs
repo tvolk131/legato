@@ -21,7 +21,7 @@ use legato_audio::win::Backend;
 use legato_net::{EndpointId, Session};
 use legato_proto::Control;
 use legato_proto::audio::{Header, Signal};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::oneshot;
 
 use crate::Status;
 mod device;
@@ -113,13 +113,13 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub fn start(route: Route, status: broadcast::Sender<Status>) -> Result<Self> {
+    pub fn start(route: Route, status: tokio::sync::mpsc::UnboundedSender<Status>) -> Result<Self> {
         Self::spawn::<Backend>(route, status)
     }
 
     fn spawn<B: AudioBackend + 'static>(
         route: Route,
-        status: broadcast::Sender<Status>,
+        status: tokio::sync::mpsc::UnboundedSender<Status>,
     ) -> Result<Self> {
         let fixed = panel::Selection {
             route: Some(route),
@@ -130,14 +130,17 @@ impl Worker {
         Self::launch::<B>(fixed, None, status)
     }
 
-    pub fn desktop(panel: Arc<Panel>, status: broadcast::Sender<Status>) -> Result<Self> {
+    pub fn desktop(
+        panel: Arc<Panel>,
+        status: tokio::sync::mpsc::UnboundedSender<Status>,
+    ) -> Result<Self> {
         Self::launch::<Backend>(panel::Selection::default(), Some(panel), status)
     }
 
     fn launch<B: AudioBackend + 'static>(
         fixed: panel::Selection,
         panel: Option<Arc<Panel>>,
-        status: broadcast::Sender<Status>,
+        status: tokio::sync::mpsc::UnboundedSender<Status>,
     ) -> Result<Self> {
         let (connections, rx) = mpsc::sync_channel(32);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -287,7 +290,7 @@ impl<B: AudioBackend> OutputDevice<B> {
 
 struct Router<B: AudioBackend> {
     route: Route,
-    status: broadcast::Sender<Status>,
+    status: tokio::sync::mpsc::UnboundedSender<Status>,
     links: HashMap<EndpointId, Link<B>>,
     output: Option<OutputDevice<B>>,
     error: Option<String>,
@@ -296,7 +299,7 @@ struct Router<B: AudioBackend> {
 }
 
 impl<B: AudioBackend> Router<B> {
-    fn new(route: Route, status: broadcast::Sender<Status>) -> Self {
+    fn new(route: Route, status: tokio::sync::mpsc::UnboundedSender<Status>) -> Self {
         Self {
             route,
             status,

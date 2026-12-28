@@ -27,6 +27,15 @@ pub fn build(
     peers: &[ConnectedPeer<'_>],
     config: &Config,
 ) -> (Layout, Vec<String>) {
+    build_layout(local, peers, config, true)
+}
+
+fn build_layout(
+    local: &Screens,
+    peers: &[ConnectedPeer<'_>],
+    config: &Config,
+    report_missing: bool,
+) -> (Layout, Vec<String>) {
     let mut layout = Layout::new(local.clone());
     let mut problems = Vec::new();
     for peer in peers {
@@ -39,6 +48,10 @@ pub fn build(
             continue;
         }
         let Some(neighbor) = neighbor else {
+            // Editors show unplaced devices with native drag or menu instructions.
+            if !report_missing {
+                continue;
+            }
             problems.push(format!(
                 "\"{}\" has no position yet, so the cursor can't reach it. Run e.g. \
                  `legato layout \"{}\" --side below --display 2`.",
@@ -127,7 +140,7 @@ impl Editor {
                 placed_us_at: p.placed_us_at,
             })
             .collect();
-        let (layout, problems) = build(local, &connected, config);
+        let (layout, problems) = build_layout(local, &connected, config, false);
         let mut unplaced_x = legato_core::layout::bounding_box(local_rects.iter().copied())
             .map_or(0.0, |b| b.right() + 200.0);
         let peers = peers
@@ -362,7 +375,7 @@ mod tests {
         assert!(!parked.placed);
         assert_eq!(parked.primary, Some(0));
         assert!(parked.bounds().unwrap().x >= 1728.0 + 200.0, "{parked:?}");
-        assert_eq!(editor.problems.len(), 1, "{:?}", editor.problems);
+        assert!(editor.problems.is_empty(), "{:?}", editor.problems);
 
         // Dropped just above the Mac: it lands flush against the top edge.
         let snapped = editor.snap(id, Point::new(-1000.0, -1500.0)).unwrap();

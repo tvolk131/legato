@@ -3333,7 +3333,6 @@ dependencies = [
  "legato-engine",
  "legato-net",
  "legato-proto",
- "n0-future",
  "serde",
  "serde_json",
  "tempfile",

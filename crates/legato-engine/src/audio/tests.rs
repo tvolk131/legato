@@ -211,7 +211,7 @@ async fn resampled_opus_reaches_the_selected_output_and_unplug_stops_capture() -
     let _devices = DEVICES.lock().await;
     reset_devices();
     let (_dir, sink_node, [p, q]) = network().await?;
-    let (status, mut events) = broadcast::channel(16);
+    let (status, mut events) = tokio::sync::mpsc::unbounded_channel();
     let from = Route::MirrorTo(sink_node.id());
     let to = Route::Output {
         id: "headset-uid".into(),
@@ -259,7 +259,9 @@ async fn resampled_opus_reaches_the_selected_output_and_unplug_stops_capture() -
     .context("remaining source went silent")?;
     assert_eq!(OUTPUT_OPENS.load(Ordering::Acquire), 1);
     UNPLUGGED.store(true, Ordering::Release);
-    let event = timeout(Duration::from_secs(5), events.recv()).await??;
+    let event = timeout(Duration::from_secs(5), events.recv())
+        .await?
+        .context("worker stopped")?;
     assert!(
         matches!(&event, Status::Problem(reason) if reason.contains("headset disconnected")),
         "{event:?}"
@@ -305,7 +307,7 @@ impl AudioBackend for Closed {
 #[tokio::test]
 async fn stop_queued_after_accept_does_not_open_capture() -> Result<()> {
     let (_dir, sink_node, [mut p]) = network().await?;
-    let (status, mut events) = broadcast::channel(16);
+    let (status, mut events) = tokio::sync::mpsc::unbounded_channel();
     let mut source = Router::<Closed>::new(Route::MirrorTo(sink_node.id()), status);
     source.connect(p.outgoing.clone());
     let id = source.links[&sink_node.id()].id.unwrap();
@@ -338,7 +340,7 @@ async fn stop_queued_after_accept_does_not_open_capture() -> Result<()> {
 
 #[tokio::test]
 async fn an_idle_worker_can_always_stop() -> Result<()> {
-    let (status, _) = broadcast::channel(16);
+    let (status, _) = tokio::sync::mpsc::unbounded_channel();
     let id = iroh::SecretKey::from_bytes(&[1; 32]).public();
     let worker = Worker::spawn::<Closed>(Route::MirrorTo(id), status)?;
     timeout(Duration::from_secs(5), worker.shutdown()).await??;
@@ -348,7 +350,7 @@ async fn an_idle_worker_can_always_stop() -> Result<()> {
 #[tokio::test]
 async fn stale_acceptance_and_a_missing_output_cannot_start_capture() -> Result<()> {
     let (_dir, sink_node, [p]) = network().await?;
-    let (status, mut events) = broadcast::channel(16);
+    let (status, mut events) = tokio::sync::mpsc::unbounded_channel();
     let mut source = Router::<Closed>::new(Route::MirrorTo(sink_node.id()), status.clone());
     let mut sink = Router::<Closed>::new(
         Route::Output {
@@ -437,7 +439,7 @@ async fn stopping_does_not_wait_for_a_permission_prompt_or_publish_late_audio() 
         resume: wait,
         released,
     });
-    let (status, _) = broadcast::channel(8);
+    let (status, _) = tokio::sync::mpsc::unbounded_channel();
     let source = Worker::spawn::<Delayed>(Route::MirrorTo(sink.id()), status)?;
     source.connected(&p.outgoing);
     assert!(
@@ -521,7 +523,7 @@ fn capture_overrun_discards_the_backlog_and_recovers_on_fresh_samples() -> Resul
 #[tokio::test]
 async fn a_silent_peer_timing_out_keeps_the_other_sources_queued_samples() -> Result<()> {
     let (_dir, sink, [a, b]) = network().await?;
-    let (status, _) = broadcast::channel(8);
+    let (status, _) = tokio::sync::mpsc::unbounded_channel();
     let mut router = Router::<Manual>::new(
         Route::Output {
             id: "speaker".into(),
@@ -587,7 +589,7 @@ async fn desktop_approval_switch_mute_and_revoke_use_one_input_session() -> Resu
     let _devices = DEVICES.lock().await;
     reset_devices();
     let (_dir, sink, [p]) = network().await?;
-    let (status, mut events) = broadcast::channel(16);
+    let (status, mut events) = tokio::sync::mpsc::unbounded_channel();
     let pc_state = tokio::sync::watch::Sender::default();
     let mac_state = tokio::sync::watch::Sender::default();
     let pc = Panel::new(&p.source, pc_state.clone());
@@ -798,6 +800,8 @@ async fn remembering_audio_is_opt_in_and_bound_to_the_exact_pairing() -> Result<
     );
     assert_eq!(state.borrow().sources[0].volume, 75);
     sink.unpair(&p.source.id())?;
+    restored.pairings_changed();
+    assert!(restored.selection.borrow().route.is_none());
     sink.store()
         .add_peer(p.source.id(), "PC0".into(), Os::Windows)?;
     assert!(restored.edit(allow, None).is_err(), "stale UI key accepted");

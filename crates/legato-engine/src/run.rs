@@ -206,10 +206,6 @@ pub(crate) async fn run(
         if ctx.engine.remember_screens(peer, screens) {
             storage.submit(Work::SaveScreens);
         }
-        ctx.status(Status::PeerScreens {
-            id: peer,
-            screens: screens.clone(),
-        });
     };
     let start_clipboard = |enabled: bool| {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -483,7 +479,6 @@ pub(crate) async fn run(
                             Control::Extended { generation, bounds } => {
                                 if let Some(v) = viewing.as_mut().filter(|v| v.matches(peer, generation)) {
                                     v.bounds = Some(bounds);
-                                    ctx.status(Status::Extended { id: peer, generation, bounds });
                                     set_portal(&viewing, viewer_window, &peers);
                                     arrange_viewer(&mut viewing, viewer_window, &layout_now, &peers);
                                 }
@@ -601,7 +596,7 @@ pub(crate) async fn run(
             layout_now = layout;
             let driving = if config.control.allows(&own_id) {
                 for problem in problems {
-                    ctx.status(Status::Problem(problem));
+                    ctx.status(Status::LayoutProblem(problem));
                 }
                 layout_now.clone()
             } else {

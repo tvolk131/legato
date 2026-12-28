@@ -72,11 +72,13 @@ The panel shows the path and can reveal the file in Finder.
 
 ```sh
 cargo test -p legato-swift-bridge
+cargo test -p legato-engine desktop::
 native/macos/test.sh
 ```
 
-The bridge tests cover commands, watch updates, settings, pairing cancellation,
-notices and the JSON contract. The Swift suite decodes the contract fixtures,
+The bridge tests cover commands, watch updates, settings, notices and the JSON
+contract. Shared engine tests cover pairing cancellation, the listener lifetime
+and dashboard updates after a stall. The Swift suite decodes the contract fixtures,
 checks command ordering and export results, and compares screenshots.
 See [Tests/README.md](Tests/README.md) for snapshot details. CI runs both on macOS 26.
 
