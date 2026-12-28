@@ -50,7 +50,9 @@ mod imp {
     pub use legato_macos::caps_lock;
 
     pub fn set_caps_lock(on: bool) {
-        if let Err(e) = legato_macos::set_caps_lock(on) {
+        if caps_lock() != on
+            && let Err(e) = legato_macos::set_caps_lock(on)
+        {
             tracing::warn!("{e}");
         }
     }
@@ -153,8 +155,14 @@ impl Injector {
         imp::injector().map(Self)
     }
 
-    pub fn apply(&mut self, action: &Inject) {
-        self.0.apply(action);
+    pub fn apply(&mut self, action: &Inject, pending_caps: Option<bool>) {
+        #[cfg(target_os = "macos")]
+        self.0.apply_with_caps(action, pending_caps);
+        #[cfg(windows)]
+        {
+            let _ = pending_caps;
+            self.0.apply(action);
+        }
     }
 
     pub fn set_invert_wheel(&mut self, invert: bool) {

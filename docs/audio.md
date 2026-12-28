@@ -1,7 +1,7 @@
 # Mirror playback to one computer
 
 Install the same build on all participating computers. The apps support audio
-starting in 0.4.0-alpha.2. Protocol 16 requires updating both ends, including
+starting in 0.4.0-alpha.2. Protocol 17 requires updating both ends, including
 CLI users. Audio starts off by default. It works without a virtual display
 and independently of who controls the pointer.
 

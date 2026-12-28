@@ -1114,6 +1114,30 @@ mod tests {
     }
 
     #[test]
+    fn caps_lock_counts_only_the_first_physical_down() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_KEYUP;
+        let (mut state, actions) = state(Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        let mut info = KBDLLHOOKSTRUCT {
+            scanCode: 0x3a,
+            ..Default::default()
+        };
+        info.dwExtraInfo = crate::INJECTED_TAG;
+        state.on_key(WM_KEYDOWN, &info);
+        info.dwExtraInfo = 0;
+        info.flags = LLKHF_INJECTED;
+        state.on_key(WM_KEYDOWN, &info);
+        assert!(actions.try_recv().is_err());
+        info.flags = Default::default();
+        for msg in [WM_KEYDOWN, WM_KEYDOWN, WM_KEYUP] {
+            assert_eq!(state.on_key(msg, &info).0, Verdict::Pass);
+        }
+        assert_eq!(
+            actions.try_iter().collect::<Vec<_>>(),
+            [Action::CapsPress { native: true }]
+        );
+    }
+
+    #[test]
     fn raw_motion_while_driving_the_peer_is_not_a_push_after_release() {
         let (mut state, _actions) = state(Rect::new(0.0, 0.0, 1920.0, 1080.0));
         state.handle(Event::LocalMotion {

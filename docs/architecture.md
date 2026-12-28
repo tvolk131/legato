@@ -111,12 +111,48 @@ that event. If the final movement of a drag was lost, the receiver moves to
 the release position while the button is still held. `Pointer` reports follow
 the separate capture path for parking and viewer alignment.
 
-`Enter` carries no held modifiers or lock state. Caps Lock is synchronized
-separately using change clocks and an endpoint-ID tie-breaker. Num Lock and
-Scroll Lock are not shared. Automatic Secure Input
+`Enter` carries no held modifiers or lock state. Num Lock and Scroll Lock
+are not shared. Automatic Secure Input
 switching prevention and a warning are not implemented; password-field behavior
 remains a manual validation gap. Windows elevated windows and the secure desktop
 also have injection restrictions; no SYSTEM service is provided.
+
+### Shared Caps Lock
+
+Each sharing run chooses a random 128-bit origin and proposes its initial native
+state as the baseline for an epoch of the same ID. The desired state is the
+baseline flipped once for each press across all origins. The capture callback
+publishes a physical toggle immediately, independently of the pointer owner.
+Windows counts the first key-down and ignores Legato's tagged input. macOS uses
+the accepted Caps Lock flag transition and records its own HID writes to avoid
+counting them again. Mapping Caps Lock to a different key suppresses the shared
+toggle. Mapping another key to Caps Lock produces one shared toggle.
+
+Input v3 reserves the former lock kind 7 and uses two reliable messages.
+
+- `CapsSnapshot` (9) carries the epoch, baseline and cumulative press counts.
+  The first counter identifies the sender for this connection. Each side
+  announces a snapshot before routing keys to a new connection. An established
+  group takes precedence over a solo run. Ties, including two groups meeting,
+  use the lower epoch ID. Merge each origin by maximum, preserving presses made
+  while disconnected. Changing the baseline never resets an origin's count.
+  Relay learned counters in snapshots so peers can converge through a third
+  computer. Stop relaying once nothing changes.
+- `CapsProgress` (10) carries the epoch and the sender's cumulative count. Ignore
+  progress outside the agreed epoch. Until the other side announces that epoch,
+  send a full snapshot so typing during connection setup stays ordered.
+
+A restart gets a fresh origin and inherits the surviving group's baseline and
+counts. With no surviving state a new group starts from a fresh baseline.
+Snapshots retain disconnected origins for deduplication, up to 1,024 origins
+including restarts. No counters are written to disk.
+
+The injector processes changes in the same queue as incoming keys. It also
+checks the desired state on entry. A local physical press passes through to
+the OS first. Readback begins after 30 ms, with at most three local retries
+and a warning if the OS still disagrees. A new target supersedes pending
+work immediately. Readback never generates a network press. Typing waits
+for neither a peer acknowledgment nor a readback timer.
 
 ## Connections and protocol
 
@@ -131,7 +167,7 @@ by endpoint identity using mDNS, DNS/pkarr, and iroh relays, with direct-path
 upgrades where possible. Traffic is end-to-end encrypted.
 
 The session ALPN is `legato/1` and pairing uses `legato/pair/1`. The core wire
-version is 16. Both peers must upgrade together from older versions. The first
+version is 17. Both peers must upgrade together from older versions. The first
 message keeps protocol 13's greeting layout so either side can report a
 mismatch before exchanging feature offers. Use the same application build on
 both machines for hardware validation.
@@ -139,7 +175,7 @@ both machines for hardware validation.
 Each peer sends a length-prefixed Postcard sequence of at most 32 distinct
 `(feature, min, max)` triples after the greeting. All three fields are nonzero
 `u16` values. Each side selects the highest shared version per feature for this
-connection. Input (1) requires version 2. Layout (2) requires version 1.
+connection. Input (1) requires version 3. Layout (2) requires version 1.
 If either lacks a shared version, the devices report an incompatibility and
 recommend updating both. Clipboard (3), files (4) and display (5) can be
 omitted independently. Clipboard files require both clipboard and files.

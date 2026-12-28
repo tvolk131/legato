@@ -1409,9 +1409,8 @@ fn the_pcs_cursor_follows_the_macs_own_pointer_on_its_display() {
     drop(viewer);
 }
 
-/// Connected machines share Caps Lock: Legato reads this PC's on a background thread that
-/// handles no input itself, about ten times a second, and sets it to match a peer's.
-/// Both have to see and change the real, system-wide state.
+/// A background reader must see system-wide changes. The live capture hook
+/// must ignore our tagged SendInput even when accepting other injected keys.
 #[test]
 #[ignore = "toggles Caps Lock"]
 fn caps_lock_is_read_and_set_system_wide() {
@@ -1419,6 +1418,7 @@ fn caps_lock_is_read_and_set_system_wide() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    let (_capture, actions) = start_capture(no_push(), Layout::new(screens()));
     let before = caps_lock();
     // A long-lived reader, like the engine's checks.
     let stop = Arc::new(AtomicBool::new(false));
@@ -1459,6 +1459,11 @@ fn caps_lock_is_read_and_set_system_wide() {
         "a background reader didn't see Caps Lock turn back"
     );
     assert_eq!(caps_lock(), before);
+    assert!(
+        !actions
+            .try_iter()
+            .any(|a| matches!(a, Action::CapsPress { .. }))
+    );
 }
 
 /// After this PC's own mouse takes over from the Mac, the Mac hears where this PC's

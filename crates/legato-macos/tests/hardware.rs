@@ -493,12 +493,23 @@ fn typed_keys_carry_the_marks_a_mac_keyboard_puts_on_them() {
     );
 }
 
-/// Connected machines share Caps Lock: Legato reads this Mac's about ten times a second
-/// and sets it (light and all) to match a peer's.
+/// HID writes must change the system lock without the tap reporting a new press.
 #[test]
 #[ignore = "toggles Caps Lock"]
 fn caps_lock_is_read_and_set() {
     use legato_macos::{caps_lock, set_caps_lock};
+    require_permissions();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Capture::start(
+        legato_core::Controller::new(Default::default(), legato_core::Layout::new(screens())),
+        move |action| {
+            if matches!(action, legato_core::Action::CapsPress { .. }) {
+                let _ = tx.send(());
+            }
+        },
+        |_, _| {},
+    )
+    .unwrap();
     let before = caps_lock();
     let wait_for = |want: bool| {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -513,8 +524,12 @@ fn caps_lock_is_read_and_set() {
     };
     let set = set_caps_lock(!before);
     let changed = set.is_ok() && wait_for(!before);
+    std::thread::sleep(Duration::from_millis(100));
     let _ = set_caps_lock(before);
     let restored = wait_for(before);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(capture);
+    assert!(rx.try_recv().is_err(), "a HID write echoed as a new press");
     eprintln!("Caps Lock was {before}; setting it: {set:?}, seen: {changed}, back: {restored}");
     assert!(set.is_ok(), "{set:?}");
     assert!(changed, "Caps Lock didn't turn {}", !before);

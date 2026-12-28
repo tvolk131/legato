@@ -45,6 +45,12 @@ impl Injector {
     }
 
     pub fn apply(&mut self, action: &Inject) {
+        self.apply_with_caps(action, None);
+    }
+
+    /// While a HID write is settling, stamp the ordered lock state on keys
+    /// immediately, even if the system flags haven't caught up.
+    pub fn apply_with_caps(&mut self, action: &Inject, caps: Option<bool>) {
         match *action {
             Inject::MoveTo { pos } => self.move_to(pos),
             Inject::Button {
@@ -57,7 +63,7 @@ impl Injector {
                 usage,
                 down,
                 repeat,
-            } => self.key(usage, down, repeat),
+            } => self.key(usage, down, repeat, caps),
             Inject::Scroll(scroll) => self.scroll(scroll),
             Inject::SendYield => {}
         }
@@ -121,14 +127,13 @@ impl Injector {
         self.cursor = pos;
     }
 
-    fn key(&mut self, hid: u16, down: bool, repeat: bool) {
+    fn key(&mut self, hid: u16, down: bool, repeat: bool, caps: Option<bool>) {
         let Some(keycode) = keymap::mac_keycode_from_hid(hid) else {
             tracing::debug!("no macOS key for HID usage {hid:#04x}");
             return;
         };
         if hid == usage::CAPS_LOCK {
-            // Only sent when another key is remapped to it: toggle the real one, which
-            // connected machines share.
+            // Standalone injector users can still post a native key directly.
             if down && let Err(e) = crate::set_caps_lock(!crate::caps_lock()) {
                 tracing::warn!("{e}");
             }
@@ -138,7 +143,7 @@ impl Injector {
             return;
         };
         // Typed with this Mac's own Caps Lock, as its keyboard would.
-        let mut marks = if crate::caps_lock() {
+        let mut marks = if caps.unwrap_or_else(crate::caps_lock) {
             CGEventFlags::MaskAlphaShift
         } else {
             CGEventFlags::empty()

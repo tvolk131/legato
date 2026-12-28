@@ -1,6 +1,7 @@
 //! The real Caps Lock: the state the HID system keeps, which the keyboard's light shows.
 
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
 
@@ -32,6 +33,24 @@ const PARAM_CONNECT: u32 = 1;
 /// `kIOHIDCapsLockState`.
 const CAPS_LOCK_STATE: i32 = 1;
 
+// IOHIDSetModifierLockState can't carry our Quartz event tag. Track the
+// system-wide bit across the tap and our HID writes, even when a write
+// generates no flags-changed event. The opposite edge is valid immediately.
+#[derive(Default)]
+pub(crate) struct CapsEvents(AtomicBool);
+
+pub(crate) static CAPS_EVENTS: CapsEvents = CapsEvents(AtomicBool::new(false));
+
+impl CapsEvents {
+    pub(crate) fn expect(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn changed(&self, on: bool) -> bool {
+        self.0.swap(on, Ordering::Relaxed) != on
+    }
+}
+
 /// Whether Caps Lock is on.
 pub fn caps_lock() -> bool {
     CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState)
@@ -54,11 +73,29 @@ pub fn set_caps_lock(on: bool) -> Result<(), String> {
         if opened != 0 {
             return Err(format!("couldn't open IOHIDSystem ({opened:#x})"));
         }
+        CAPS_EVENTS.expect(on);
         let set = IOHIDSetModifierLockState(connect, CAPS_LOCK_STATE, on);
         IOServiceClose(connect);
         if set != 0 {
+            CAPS_EVENTS.expect(caps_lock());
             return Err(format!("couldn't set Caps Lock ({set:#x})"));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hid_echoes_and_duplicate_flags_do_not_hide_a_quick_reversal() {
+        let events = CapsEvents::default();
+        events.expect(true);
+        assert!(!events.changed(true));
+        assert!(events.changed(false));
+        assert!(!events.changed(false));
+        events.expect(true);
+        assert!(events.changed(false), "a HID write need not emit an event");
+    }
 }

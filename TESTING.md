@@ -57,12 +57,12 @@ screens, cursor shapes, and failed persistence. They do not run a previous-relea
 matrix or an injectable loss/reorder transport. Pairing has one-at-a-time gating
 and timeouts, not an attempt-rate limiter.
 
-Protocol 16 tests include a frozen protocol 13 greeting, input v2 negotiation,
-rejection of input v1, bounded control frames and a loopback peer offering
+Protocol 17 tests include a frozen protocol 13 greeting, input v3 negotiation,
+rejection of input v2, bounded control frames and a loopback peer offering
 only input, layout and an unknown extension. The peer can exchange input but
 cannot use file, clipboard or video streams.
 Run `cargo test --locked -p legato-proto -p legato-net`. For a manual
-upgrade check, connect a paired 0.4.0-alpha.1 device to a protocol 16 build, verify
+upgrade check, connect a paired 0.4.0-alpha.2 device to a protocol 17 build, verify
 the version mismatch, then upgrade the other device and reconnect without
 pairing again.
 
@@ -349,13 +349,7 @@ The Mac encodes and Windows decodes, so the two ends are tested against each oth
   - the copy it starts waits for it to exit, then crashes the same way;
   - within a minute of the first crash, that copy doesn't start a third.
   The GPU error handler (log instead of crash) can't be provoked in a test: it needs a failing GPU surface.
-- **Shared Caps Lock (pure core; macOS and Windows, every PR):** the core sync covers several cases:
-  - a change is told to peers and set there, without echoing back;
-  - on connecting, both settle on one state;
-  - crossing changes end the same on both;
-  - a peer's change that takes a moment to show isn't sent back;
-  - the Caps Lock key toggles the machine it's pressed on and isn't forwarded, unless it's remapped.
-  The hardware tests set Caps Lock and check that a reader on another thread sees it change and change back. On Windows that reader is a long-lived thread that handles no input, like the engine's.
+- **Shared Caps Lock (every PR)** covers simultaneous presses, immediate reversals, duplicate and stale messages, reconnects, restarts, indirect updates, remaps, auto-repeat and bounded readback retries. A loopback test sends a reversal and a letter together and checks their order. Hosted desktop tests set and restore the native lock with capture running and check for synthetic echoes.
 - **Keys typed on the Mac (macOS, every PR):** a listen-only tap records the keys the injector posts. ← carries the function-key and keypad marks a Mac keyboard puts on it, F13 the function-key mark, keypad 1 the keypad mark, and A neither. Control-← carries Control and the function-key mark, which macOS's "Move left a space" needs. The log shows whether it reached the session or macOS took it as its shortcut first, next to a Control-only one posted for comparison. The CI Mac has one space, so the switch itself is only visible on real hardware.
 - **Crossing from the Mac (macOS, every PR):** the Mac's trackpad crosses to a peer and keeps driving it. macOS reports a warp's jump in the next event's delta (rdar://11757097), so the test posts events the way the hardware reports them, with the spike in the delta. Neither the warp to the park point nor the warp back may bounce the pointer (both did, every other event, until 0.3.0-alpha.15). After the first event, each moves the peer's cursor by its own motion, however far the hidden cursor has drifted. A trackpad moves it though its events are dropped, and alpha.15 summed the drift, so the pointer moved like a pointing stick. Synthetic events move the cursor even when the tap drops them, so the held cursor itself can't be checked here.
 - **Portal (pure core):** motion over the picture places the Mac cursor absolutely, and input over it goes to the Mac. Leaving (without a button held), closing, yielding and losing the Mac each end it. Dragging off the picture continues on the MacBook's screen, moving onto the extra display from the MacBook enters the portal, and pushing past a full-screen portal's edge towards the Mac crosses over, all without telling the Mac the cursor left.
@@ -397,7 +391,26 @@ are the release checklist.
 | Displays | Single, dual, mixed DPI, arranged left/right/above |
 | Network | Same Wi-Fi, Ethernet↔Wi-Fi, different networks (relay then direct), VPN on one side |
 
-**Layout typing test:** type every printable key on each layout pair, with and without Shift and Option/AltGr, and compare the typed characters against an expected table. A cross-machine automated harness is not implemented.
+### Caps Lock on two keyboards
+
+Use matching builds and plain text editors. Check typed case and the keyboard
+lights separately. On the Mac, hold the key long enough for macOS to accept it.
+
+1. Start with Caps Lock off. Type `a` immediately after each toggle, alternating
+   keyboards while switching the pointer back and forth. Expect `A`, `a`, `A`, `a`.
+   Repeat while keeping the pointer on one machine and then the other.
+2. Press once on each keyboard as close together as possible. After both
+   toggles arrive, both computers should type in the starting case.
+3. Disconnect the network with sharing still running. Toggle on each side,
+   reconnect and check the combined result. Restart Legato on one machine
+   and check that the next press there counts once.
+4. Repeat with a designated controller. Map Caps Lock to Control on the
+   remote computer, then another key to Caps Lock. Verify the former produces
+   only Control and the latter toggles once.
+
+### Keyboard layouts and desktop behavior
+
+Type every printable key on each layout pair, with and without Shift and Option/AltGr, and compare the typed characters against an expected table. A cross-machine automated harness is not implemented.
 
 **Mac vs Windows differences to test explicitly:**
 - coordinates: points vs physical pixels, and speed parity across DPI

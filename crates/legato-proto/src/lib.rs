@@ -19,7 +19,11 @@ mod control;
 pub mod features;
 
 /// Bumped on incompatible wire changes.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
+
+/// Includes disconnected origins retained for the lifetime of a shared lock.
+/// Even at 29 bytes per entry this fits comfortably in one control frame.
+pub const MAX_CAPS_ORIGINS: usize = 1024;
 
 /// ALPN for the input-sharing session. Only paired peers may use it.
 pub const SESSION_ALPN: &[u8] = b"legato/1";
@@ -265,9 +269,15 @@ pub enum Control {
         origin: Point,
         picture: Rect,
     },
-    /// The sender's Caps Lock is `on`, as of its change number `clock`: connected
-    /// machines share one Caps Lock, and the newest change wins.
-    CapsLock { on: bool, clock: u64 },
+    /// Shared Caps Lock baseline and cumulative presses per sharing run. The first
+    /// counter identifies the sender on this connection. Other counters can be relayed.
+    CapsSnapshot {
+        epoch: u128,
+        initial_state: bool,
+        counters: Vec<(u128, u64)>,
+    },
+    /// Advance only the sender's counter, on the same ordered stream as typing.
+    CapsProgress { epoch: u128, presses: u64 },
 }
 
 /// The extra display a viewer asks for.
@@ -666,7 +676,15 @@ mod tests {
                 origin: Point::new(-96.0, -1080.0),
                 picture: Rect::new(0.0, 0.0, 3840.0, 2160.0),
             },
-            Control::CapsLock { on: true, clock: 7 },
+            Control::CapsSnapshot {
+                epoch: u128::MAX,
+                initial_state: true,
+                counters: vec![(1, 0), (u128::MAX, u64::MAX)],
+            },
+            Control::CapsProgress {
+                epoch: u128::MAX,
+                presses: u64::MAX,
+            },
         ];
         for msg in msgs {
             let frame = msg.encode(agreed()).unwrap();
@@ -677,18 +695,55 @@ mod tests {
     }
 
     #[test]
-    fn frozen_v13_greeting_and_v16_control_headers() {
+    fn caps_frames_are_bounded_unambiguous_and_require_input_v3() {
+        let frame = Control::CapsProgress {
+            epoch: 5,
+            presses: 7,
+        }
+        .encode(agreed())
+        .unwrap();
+        assert_eq!(frame, [8, 0, 0, 0, 1, 0, 3, 0, 10, 0, 5, 7]);
+        let snapshot = |counters| Control::CapsSnapshot {
+            epoch: 5,
+            initial_state: false,
+            counters,
+        };
+        let full = snapshot(
+            (0..MAX_CAPS_ORIGINS as u128)
+                .map(|id| (id, u64::MAX))
+                .collect(),
+        );
+        let bytes = full.encode(agreed()).unwrap();
+        assert_eq!(Control::decode(&bytes[4..], agreed()).unwrap(), Some(full));
+        for counters in [vec![], vec![(5, 1), (5, 2)], vec![(6, 1)]] {
+            assert!(snapshot(counters.clone()).encode(agreed()).is_err());
+            let mut frame = vec![1, 0, 3, 0, 9, 0];
+            frame.extend(postcard::to_stdvec(&(5u128, false, counters)).unwrap());
+            assert!(Control::decode(&frame, agreed()).is_err());
+        }
+        let mut huge = vec![1, 0, 3, 0, 9, 0, 5, 0];
+        huge.extend(postcard::to_stdvec(&usize::MAX).unwrap());
+        assert!(matches!(
+            Control::decode(&huge, agreed()),
+            Err(DecodeError::Control(_))
+        ));
+        assert!(Control::decode(&[1, 0, 2, 0, 7, 0, 1, 1], agreed()).is_err());
+        assert!(Control::decode(&[1, 0, 3, 0, 7, 0, 1, 1], agreed()).is_err());
+    }
+
+    #[test]
+    fn frozen_v13_greeting_and_v17_control_headers() {
         // Protocol 13 Control::Hello with empty names and no displays, scale 1.
         let bytes = [0, 13, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 240, 63];
         let Greeting::Hello(mut old) = decode_frame(&bytes).unwrap();
         assert_eq!((old.protocol, old.os), (13, Os::Windows));
         old.protocol = PROTOCOL_VERSION;
         let frame = encode_frame(&Greeting::Hello(old));
-        assert_eq!(&frame[4..6], &[0, 16]);
+        assert_eq!(&frame[4..6], &[0, 17]);
         assert_eq!(&frame[6..], &bytes[2..]);
         assert_eq!(
             Control::Leave.encode(agreed()).unwrap(),
-            [6, 0, 0, 0, 1, 0, 2, 0, 2, 0]
+            [6, 0, 0, 0, 1, 0, 3, 0, 2, 0]
         );
         assert_eq!(
             Control::Keyframe {
@@ -722,11 +777,11 @@ mod tests {
             );
         }
         for frame in [
-            &[1, 0, 2, 0, 1][..],   // truncated
-            &[1, 0, 1, 0, 2, 0],    // wrong input version
-            &[1, 0, 2, 0, 99, 0],   // unknown input kind
-            &[1, 0, 2, 0, 2, 0, 1], // trailing data on Leave
-            &[1, 0, 2, 0, 3, 0, 4], // missing key state
+            &[1, 0, 3, 0, 1][..],   // truncated
+            &[1, 0, 2, 0, 2, 0],    // wrong input version
+            &[1, 0, 3, 0, 99, 0],   // unknown input kind
+            &[1, 0, 3, 0, 2, 0, 1], // trailing data on Leave
+            &[1, 0, 3, 0, 3, 0, 4], // missing key state
         ] {
             assert!(Control::decode(frame, n).is_err());
         }
