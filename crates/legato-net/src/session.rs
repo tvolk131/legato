@@ -402,6 +402,7 @@ impl Session {
                 | Control::Button { .. }
                 | Control::Scroll { .. }
                 | Control::Yield
+                | Control::CapsProgress { .. }
         );
         self.is_active()
             && self.features.supports(msg.feature())

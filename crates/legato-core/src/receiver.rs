@@ -180,7 +180,8 @@ impl Receiver {
             | Control::Keyframe { .. }
             | Control::ExtendResize { .. }
             | Control::ExtendArrange { .. }
-            | Control::CapsLock { .. } => {}
+            | Control::CapsProgress { .. }
+            | Control::CapsSnapshot { .. } => {}
         }
     }
 

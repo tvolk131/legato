@@ -44,7 +44,7 @@ impl VersionRange {
 
 /// Sent as a Postcard sequence after both greetings have passed the core check.
 pub const SUPPORTED: &[VersionRange] = &[
-    VersionRange::exact(INPUT, 2),
+    VersionRange::exact(INPUT, 3),
     VersionRange::v1(LAYOUT),
     VersionRange::exact(CLIPBOARD, 2),
     VersionRange::v1(FILES),
@@ -165,11 +165,11 @@ mod tests {
             VersionRange {
                 feature: INPUT,
                 min: 1,
-                max: 2,
+                max: 3,
             },
         ];
         let n = negotiate(&offers).unwrap();
-        assert_eq!(n.version(INPUT), Some(2));
+        assert_eq!(n.version(INPUT), Some(3));
         assert_eq!(n.version(LAYOUT), Some(1));
         for feature in [Feature(500), DISPLAY, CLIPBOARD, AUDIO] {
             assert!(!n.supports(feature));
@@ -220,7 +220,7 @@ mod tests {
             Err(DecodeError::RequiredFeature("input"))
         ));
         let mut incompatible = SUPPORTED.to_vec();
-        incompatible[0] = VersionRange::v1(INPUT);
+        incompatible[0] = VersionRange::exact(INPUT, 2);
         assert!(matches!(
             negotiate(&incompatible),
             Err(DecodeError::RequiredFeature("input"))

@@ -17,7 +17,8 @@ impl Control {
             | Self::Button { .. }
             | Self::Scroll { .. }
             | Self::Yield
-            | Self::CapsLock { .. }
+            | Self::CapsSnapshot { .. }
+            | Self::CapsProgress { .. }
             | Self::ControlMode(_) => INPUT,
             Self::Screens(_) | Self::Placement { .. } => LAYOUT,
             Self::Audio(_) => AUDIO,
@@ -58,8 +59,16 @@ impl Control {
                 scroll,
             } => header.frame(5, (visit, seq, pos, scroll)),
             Self::Yield => header.frame(6, ()),
-            Self::CapsLock { on, clock } => header.frame(7, (on, clock)),
             Self::ControlMode(mode) => header.frame(8, mode),
+            Self::CapsSnapshot {
+                epoch,
+                initial_state,
+                counters,
+            } => {
+                check_counters(*epoch, counters)?;
+                header.frame(9, (epoch, initial_state, counters))
+            }
+            Self::CapsProgress { epoch, presses } => header.frame(10, (epoch, presses)),
             Self::Screens(screens) => header.frame(1, screens),
             Self::Placement { offset } => header.frame(2, offset),
             Self::Audio(Signal::Output(label)) => {
@@ -146,11 +155,33 @@ impl Control {
                 fields::<()>(body)?;
                 Self::Yield
             }
-            (INPUT, 7) => {
-                let (on, clock) = fields(body)?;
-                Self::CapsLock { on, clock }
-            }
+            // Kind 7 was the input v2 last-writer-wins lock.
             (INPUT, 8) => Self::ControlMode(fields(body)?),
+            (INPUT, 9) => {
+                // Bound the Postcard sequence before allocating from its length.
+                let ((epoch, initial_state, len), mut rest) =
+                    postcard::take_from_bytes::<(u128, bool, usize)>(body)?;
+                if len > crate::MAX_CAPS_ORIGINS {
+                    return Err(DecodeError::Control("too many Caps Lock origins"));
+                }
+                let mut counters = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let (entry, tail) = postcard::take_from_bytes(rest)?;
+                    counters.push(entry);
+                    rest = tail;
+                }
+                fields::<()>(rest)?;
+                check_counters(epoch, &counters)?;
+                Self::CapsSnapshot {
+                    epoch,
+                    initial_state,
+                    counters,
+                }
+            }
+            (INPUT, 10) => {
+                let (epoch, presses) = fields(body)?;
+                Self::CapsProgress { epoch, presses }
+            }
             (LAYOUT, 1) => Self::Screens(fields(body)?),
             (LAYOUT, 2) => Self::Placement {
                 offset: fields(body)?,
@@ -234,6 +265,17 @@ impl Header {
         frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
         Ok(frame)
     }
+}
+
+fn check_counters(epoch: u128, counters: &[(u128, u64)]) -> Result<(), DecodeError> {
+    let mut origins = std::collections::HashSet::new();
+    if counters.len() > crate::MAX_CAPS_ORIGINS
+        || counters.iter().any(|&(id, _)| !origins.insert(id))
+        || !origins.contains(&epoch)
+    {
+        return Err(DecodeError::Control("invalid Caps Lock origins"));
+    }
+    Ok(())
 }
 
 fn check_label(label: &Option<String>) -> Result<(), DecodeError> {

@@ -1358,8 +1358,9 @@ fn caps_lock_stays_on_the_machine_its_pressed_on() {
     // Driving the Mac: Caps Lock toggles this machine, and the shared state carries it
     // over, so it isn't sent as a key (which would toggle the Mac twice).
     assert_eq!(h.step(0, key(usage::CAPS_LOCK, true)), Verdict::Pass);
+    assert_eq!(h.step(15, key(usage::CAPS_LOCK, true)), Verdict::Pass);
     assert_eq!(h.step(30, key(usage::CAPS_LOCK, false)), Verdict::Pass);
-    assert!(h.take().is_empty());
+    assert_eq!(h.take(), [Action::CapsPress { native: true }]);
     assert_eq!(
         h.c.active_peer(),
         Some(MAC),
@@ -1376,6 +1377,59 @@ fn caps_lock_stays_on_the_machine_its_pressed_on() {
             usage: usage::LEFT_CTRL,
             down: true
         }]
+    );
+}
+
+#[test]
+fn caps_lock_is_published_once_before_typing_and_remaps_do_not_double_toggle() {
+    let mut h = Harness::new();
+    h.step(0, key(usage::CAPS_LOCK, true));
+    h.step(0, key(usage::CAPS_LOCK, false));
+    assert_eq!(h.take(), [Action::CapsPress { native: true }]);
+    h.cross_to_mac(1920.0);
+    h.take();
+    let mut remap = KeyRemap::identity();
+    remap.set(usage::CAPS_LOCK, usage::LEFT_CTRL);
+    remap.set(usage::RIGHT_CTRL, usage::CAPS_LOCK);
+    h.c.set_remap(MAC, remap);
+    h.step(0, key(usage::CAPS_LOCK, true));
+    h.step(0, key(usage::CAPS_LOCK, false));
+    assert!(matches!(
+        h.take().as_slice(),
+        [
+            Action::CheckCapsLock,
+            Action::Send {
+                msg: Control::Key {
+                    usage: usage::LEFT_CTRL,
+                    down: true
+                },
+                ..
+            },
+            Action::Send {
+                msg: Control::Key {
+                    usage: usage::LEFT_CTRL,
+                    down: false
+                },
+                ..
+            }
+        ]
+    ));
+    for down in [true, true, false] {
+        assert_eq!(h.step(0, key(usage::RIGHT_CTRL, down)), Verdict::Swallow);
+    }
+    h.step(0, key(4, true));
+    assert_eq!(
+        h.take(),
+        [
+            Action::CapsPress { native: false },
+            Action::Send {
+                to: MAC,
+                msg: Control::Key {
+                    usage: 4,
+                    down: true
+                }
+            }
+        ]
     );
 }
 

@@ -176,6 +176,11 @@ pub enum Verdict {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    /// Publish one toggle before the next forwarded key. An unmodified physical
+    /// press also passes through to the local OS. A remap to Caps Lock doesn't.
+    CapsPress { native: bool },
+    /// A physical Caps Lock was mapped away. Verify that it stayed suppressed.
+    CheckCapsLock,
     /// Send a reliable control message.
     Send { to: MachineId, msg: Control },
     /// Send an unreliable datagram.
@@ -1062,7 +1067,7 @@ impl Controller {
         if !down {
             return match self.keys.remove(&usage) {
                 Some(held) => self.release(held, out),
-                // Caps Lock that stayed on this machine (below) isn't tracked.
+                // A Caps Lock release after capture started mid-press.
                 None if usage == CAPS_LOCK => Verdict::Pass,
                 // A release we never saw pressed: follow the cursor.
                 None => match self.current_route() {
@@ -1081,6 +1086,15 @@ impl Controller {
         // Caps Lock toggles the machine it's pressed on, and connected machines share it
         // (see `crate::locks`): it isn't sent along, unless remapped to another key there.
         if usage == CAPS_LOCK && self.sent_as(self.current_route(), usage) == usage {
+            // Track until release so Windows auto-repeat can't count as a press.
+            self.keys.insert(
+                usage,
+                HeldKey {
+                    route: Route::Local,
+                    sent: usage,
+                },
+            );
+            out.push(Action::CapsPress { native: true });
             return Verdict::Pass;
         }
         self.resume(out);
@@ -1088,6 +1102,9 @@ impl Controller {
         let route = self.current_route();
         let sent = self.sent_as(route, usage);
         let held = HeldKey { route, sent };
+        if usage == CAPS_LOCK && sent != CAPS_LOCK {
+            out.push(Action::CheckCapsLock);
+        }
         // Another key mapped to the same one is already holding it there.
         let already_held = self.holding(held);
         self.keys.insert(usage, held);
@@ -1127,6 +1144,12 @@ impl Controller {
         match route {
             Route::Local => Verdict::Pass,
             Route::Dropped => Verdict::Swallow,
+            Route::Peer(_) if usage == crate::keymap::usage::CAPS_LOCK => {
+                if down {
+                    out.push(Action::CapsPress { native: false });
+                }
+                Verdict::Swallow
+            }
             Route::Peer(peer) => {
                 out.push(Action::Send {
                     to: peer,

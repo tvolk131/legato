@@ -30,14 +30,14 @@ use crate::files;
 use crate::platform::{self, Capture, Injector};
 use crate::{Ctx, Status};
 
+mod caps;
 #[cfg(target_os = "macos")]
 mod display;
 mod input;
 mod storage;
+use caps::{Desk, NativeCaps};
 use input::InputReceiver;
 use storage::{Storage, Work};
-
-type BySessions = Arc<RwLock<HashMap<MachineId, Arc<Session>>>>;
 
 struct Peer {
     session: Arc<Session>,
@@ -68,6 +68,10 @@ fn control_mode(config: &Config) -> ControlMode {
 
 /// Messages for the injection thread.
 enum Input {
+    Caps {
+        on: bool,
+        apply: bool,
+    },
     Control(MachineId, Arc<Session>, Control),
     Datagram(MachineId, Datagram),
     /// Input that didn't come from a peer was seen here: what it was and where the OS
@@ -174,19 +178,13 @@ pub(crate) async fn run(
 ) -> Result<()> {
     platform::check_permissions()?;
     let mut screen_updates = ctx.engine.screen_updates();
-    let me = ctx.engine.net().id();
-    let own_id = me.to_string();
-    // Connected machines share one Caps Lock: watch this machine's, and set it to match
-    // a peer's newer change.
-    let mut caps = legato_core::locks::CapsLock::new(platform::caps_lock());
-    let mut caps_check = tokio::time::interval(std::time::Duration::from_millis(100));
-    caps_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let own_id = ctx.engine.net().id().to_string();
     let mut config = ctx.config.borrow_and_update().clone();
 
     // Being driven: inject on a thread of its own.
-    let sessions: BySessions = Arc::default();
     let controlled = Arc::new(AtomicU32::new(MachineId::LOCAL.0));
     let (inject_tx, inject_rx) = std_mpsc::channel();
+    let desk = Arc::new(RwLock::new(Desk::new(inject_tx.clone())?));
     let (notice_tx, mut notices) = mpsc::unbounded_channel();
     let injector = {
         let notice_tx = notice_tx.clone();
@@ -202,26 +200,27 @@ pub(crate) async fn run(
     // Files dragged across an edge and released on another machine.
     let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel::<(Arc<Session>, Vec<PathBuf>)>();
     let capture = {
-        let sessions = sessions.clone();
+        let desk = desk.clone();
         let inject_tx = inject_tx.clone();
         let mut active = None;
         let mut filter = ActivityFilter::default();
         Capture::start(
             Controller::new(controller_config(&config), Layout::new(local.clone())),
             move |action| {
-                let sessions = sessions.read().unwrap();
                 match action {
+                    Action::CapsPress { native } => desk.write().unwrap().press(native),
+                    Action::CheckCapsLock => desk.read().unwrap().request(false),
                     Action::Send { to, msg } => {
                         if matches!(msg, Control::Enter { .. }) {
                             active = Some(to);
                             let _ = notice_tx.send(InputNotice::Controlling(to, true));
                         }
-                        if let Some(s) = sessions.get(&to) {
+                        if let Some(s) = desk.read().unwrap().sessions.get(&to) {
                             s.send(msg);
                         }
                     }
                     Action::Datagram { to, msg } => {
-                        if let Some(s) = sessions.get(&to) {
+                        if let Some(s) = desk.read().unwrap().sessions.get(&to) {
                             s.send_datagram(&msg);
                         }
                     }
@@ -233,7 +232,7 @@ pub(crate) async fn run(
                     // Still on the same peer, just shown in the portal window again.
                     Action::Capture | Action::EnterPortal { .. } | Action::ShowOnPortal { .. } => {}
                     Action::Drop { to, files } => {
-                        if let Some(s) = sessions.get(&to) {
+                        if let Some(s) = desk.read().unwrap().sessions.get(&to) {
                             let _ = dropped_tx.send((s.clone(), files));
                         }
                     }
@@ -272,7 +271,7 @@ pub(crate) async fn run(
     };
     let start_clipboard = |enabled: bool| {
         let (tx, rx) = mpsc::unbounded_channel();
-        let sessions = sessions.clone();
+        let desk = desk.clone();
         let engine = ctx.engine.clone();
         let status = ctx.engine.status.clone();
         let watcher = enabled
@@ -280,9 +279,9 @@ pub(crate) async fn run(
                 ClipboardSync::start(
                     move || {
                         engine.net().invalidate_clipboard();
-                        sessions
-                            .read()
+                        desk.read()
                             .unwrap()
+                            .sessions
                             .values()
                             .filter(|s| s.features.supports(CLIPBOARD) && s.is_active())
                             .cloned()
@@ -309,9 +308,9 @@ pub(crate) async fn run(
 
     let session_for = |ids: &HashMap<EndpointId, MachineId>, peer: &EndpointId| {
         let machine = ids.get(peer)?;
-        sessions
-            .read()
+        desk.read()
             .unwrap()
+            .sessions
             .get(machine)
             .filter(|s| s.is_active())
             .cloned()
@@ -399,13 +398,6 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             _ = &mut stop => break,
-            _ = caps_check.tick() => {
-                if let Some(msg) = caps.local(platform::caps_lock()) {
-                    for p in peers.values() {
-                        p.session.send(msg.clone());
-                    }
-                }
-            }
             changed = screen_updates.changed() => {
                 if changed.is_err() { break; }
                 local = screen_updates.borrow_and_update().clone();
@@ -575,11 +567,10 @@ pub(crate) async fn run(
                         });
                         peer_screens(&ctx, session.peer, &session.remote.screens);
                         session.send(Control::ControlMode(control_mode(&config)));
-                        session.send(caps.announce());
                         if let Some(worker) = audio {
                             worker.connected(&session);
                         }
-                        sessions.write().unwrap().insert(machine, session.clone());
+                        desk.write().unwrap().connected(machine, session.clone());
                         peers.insert(machine, Peer {
                             screens: session.remote.screens.clone(),
                             may_drive: config.control.allows(&session.peer.to_string()),
@@ -628,13 +619,11 @@ pub(crate) async fn run(
                                 layout_now = relayout(&local, &peers, &config, &ctx);
                                 arrange(&mut viewing, viewer_window, &layout_now, &ids);
                             }
-                            Control::CapsLock { on, clock } => {
-                                // Ties go to the machine with the lower id.
-                                let peer_first = peer.as_bytes() < me.as_bytes();
-                                if let Some(on) = caps.remote(on, clock, peer_first) {
-                                    platform::set_caps_lock(on);
-                                }
+                            Control::CapsSnapshot { .. } | Control::CapsProgress { .. } => {
+                                desk.write().unwrap().receive(machine, msg);
                             }
+                            // Lock transitions always use the shared counters, including remaps.
+                            Control::Key { usage: legato_core::keymap::usage::CAPS_LOCK, .. } => {}
                             Control::ControlMode(mode) => storage.submit(Work::ApplyMode(p.session.clone(), mode)),
                             Control::ExtendRequest { request, generation } => {
                                 if generation <= p.last_viewer_request { continue; }
@@ -699,6 +688,9 @@ pub(crate) async fn run(
                                     continue;
                                 }
                                 if let Control::Enter { seq, .. } = input {
+                                    // Repair native drift after sleep or a missed hook
+                                    // before the first key of this visit. No wire traffic.
+                                    desk.read().unwrap().request(true);
                                     // Its pointer came across onto this machine's screens.
                                     capture.send(CaptureCommand::Event(Event::PeerEntered {
                                         peer: machine,
@@ -762,7 +754,7 @@ pub(crate) async fn run(
                                 reason,
                             });
                         }
-                        sessions.write().unwrap().remove(&machine);
+                        desk.write().unwrap().disconnected(machine);
                         #[cfg(target_os = "macos")]
                         host.stop(peer, None, clear_shown);
                         if let Some(view) = viewing.take_if(|v| v.peer == peer) {
@@ -846,6 +838,7 @@ fn inject_loop(
     notices: mpsc::UnboundedSender<InputNotice>,
 ) {
     let mut input = InputReceiver::new(platform::receiver_config());
+    let mut caps = NativeCaps::default();
     let Some(mut injector) = Injector::new() else {
         tracing::error!("could not set up input injection");
         return;
@@ -862,12 +855,22 @@ fn inject_loop(
     let mut controlled = None;
     let mut driver_session: Option<Arc<Session>> = None;
     loop {
-        let received = match input.receiver.next_deadline() {
+        let deadline = input
+            .receiver
+            .next_deadline()
+            .into_iter()
+            .chain(caps.deadline())
+            .min();
+        let received = match deadline {
             Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let now = Instant::now();
         let stop = match received {
+            Ok(Input::Caps { on, apply }) => {
+                caps.request(now, on, apply, platform::set_caps_lock);
+                false
+            }
             Ok(Input::Control(peer, session, msg)) => {
                 if !session.is_active() {
                     continue;
@@ -985,6 +988,9 @@ fn inject_loop(
         } else {
             input.receiver.tick(now, &mut out);
         }
+        if !stop {
+            caps.tick(now, platform::caps_lock, platform::set_caps_lock);
+        }
         for action in out.drain(..) {
             if action == Inject::SendYield {
                 if let (Some(machine), Some(session)) = (input.driver, &driver_session)
@@ -994,7 +1000,7 @@ fn inject_loop(
                     let _ = notices.send(InputNotice::Yielded(machine));
                 }
             } else {
-                injector.apply(&action);
+                injector.apply(&action, caps.target());
             }
         }
         let owner = input.driver.filter(|_| input.receiver.is_controlled());

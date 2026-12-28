@@ -22,6 +22,10 @@ Published alpha packages through alpha.30 used ad-hoc Mac signatures and may nee
 
 Finder drag-out, custom cursor images, and Windows secure-desktop control are outside the current feature set. Automatic prevention of switching during macOS Secure Input is not implemented; password-field behavior remains a validation gap.
 
+Caps Lock is shared across connected keyboards. You can switch keyboards
+between presses, even when the pointer stays on the same computer. Upgrade
+all computers together for protocol 17.
+
 ## Share audio
 
 In **Audio** on the computer with the headphones or speakers, choose that
@@ -33,8 +37,7 @@ your headphones on the Mac and allow your PC, then choose the Mac on Windows.
 notifications and browser audio. Each end must opt in. Use **Remember this
 arrangement** on both ends to reconnect across launches. See the
 [audio guide](https://github.com/tvolk131/legato/blob/main/docs/audio.md)
-for mixing, permissions and recovery. Upgrade both computers together for
-protocol 16.
+for mixing, permissions and recovery.
 
 ## Command line and source builds
 

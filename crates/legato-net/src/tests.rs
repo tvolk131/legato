@@ -268,7 +268,7 @@ async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_stream
         });
         write_frame(&mut send, &offer).await.unwrap();
         let session = next_connected(&mut events).await;
-        assert_eq!(session.features.version(INPUT), Some(2));
+        assert_eq!(session.features.version(INPUT), Some(3));
         assert!(!session.features.supports(DISPLAY));
         assert!(!session.send(Control::Keyframe {
             generation: 77,
@@ -328,7 +328,7 @@ async fn input_only_peer_skips_unknown_extensions_and_cannot_use_optional_stream
         );
 
         // An unknown kind for negotiated input cannot be skipped safely.
-        send.write_all(&[6, 0, 0, 0, 1, 0, 2, 0, 99, 0])
+        send.write_all(&[6, 0, 0, 0, 1, 0, 3, 0, 99, 0])
             .await
             .unwrap();
         assert_matches!(events.recv().await, Some(SessionEvent::Disconnected { .. }));
@@ -348,12 +348,21 @@ async fn paired_peers_connect_and_exchange_input() {
     let before = a_session.traffic();
     assert_eq!(a_session.take_input_write_us(), None);
 
-    // Reliable control messages arrive in order.
+    // The lock update must precede the first character, even in one burst.
     let msgs = [
+        Control::CapsSnapshot {
+            epoch: 7,
+            initial_state: false,
+            counters: vec![(7, 0)],
+        },
         Control::Enter {
             visit: 42,
             seq: 1,
             pos: Point::new(864.0, 0.5),
+        },
+        Control::CapsProgress {
+            epoch: 7,
+            presses: 1,
         },
         Control::Key {
             usage: 0x04,

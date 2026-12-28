@@ -20,12 +20,13 @@ use objc2_core_foundation::{
     CFRunLoopSourceContext, CFRunLoopTimer, CFRunLoopTimerContext, CGPoint, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDisplayHideCursor, CGDisplayShowCursor, CGEvent, CGEventField, CGEventMask,
-    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
-    CGMainDisplayID, CGWarpMouseCursorPosition,
+    CGDisplayBounds, CGDisplayHideCursor, CGDisplayShowCursor, CGEvent, CGEventField, CGEventFlags,
+    CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy,
+    CGEventType, CGMainDisplayID, CGWarpMouseCursorPosition,
 };
 
 use crate::INJECTED_TAG;
+use crate::locks::CAPS_EVENTS;
 
 /// Distant fire date used to park the on-demand report timer when idle.
 const DISTANT_FUTURE: f64 = 1.0e10;
@@ -61,6 +62,7 @@ impl Capture {
         let thread = std::thread::Builder::new()
             .name("legato-capture".into())
             .spawn(move || {
+                CAPS_EVENTS.expect(crate::caps_lock());
                 // Built on the tap thread: it holds CF objects that must stay there.
                 let state = TapState {
                     controller,
@@ -284,6 +286,10 @@ impl TapState {
                 else {
                     return Verdict::Pass;
                 };
+                // Physical Caps Lock reports the accepted toggle in FlagsChanged.
+                if hid == usage::CAPS_LOCK {
+                    return Verdict::Pass;
+                }
                 if !captured {
                     self.local(LocalInput::Other, ty, ev);
                 }
@@ -392,6 +398,12 @@ impl TapState {
             CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode) as u16;
         let flags = CGEvent::flags(Some(ev)).0;
         let previous = std::mem::replace(&mut self.flags, flags);
+        if keycode == CAPS_LOCK_KEYCODE
+            && (CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUnixProcessID) != 0
+                || !CAPS_EVENTS.changed(flags & CGEventFlags::MaskAlphaShift.0 != 0))
+        {
+            return Verdict::Pass;
+        }
         if !captured {
             self.local(LocalInput::Other, CGEventType::FlagsChanged, ev);
         }
@@ -759,6 +771,22 @@ mod tests {
             assert!(seen.is_empty(), "{name} from a program: {seen:?}");
             assert_eq!(verdict, Verdict::Pass, "{name} still reaches the Mac");
         }
+    }
+
+    #[test]
+    fn only_an_accepted_physical_caps_transition_reaches_the_controller() {
+        let ev = CGEvent::new_keyboard_event(None, CAPS_LOCK_KEYCODE, true).unwrap();
+        CGEvent::set_flags(Some(&ev), CGEventFlags::MaskAlphaShift);
+        CAPS_EVENTS.expect(false);
+        let seen = |pid| reported(CGEventType::FlagsChanged, &ev, pid).0;
+        assert!(seen(PROGRAM).is_empty());
+        assert_eq!(seen(0), [LocalInput::Other]);
+        assert!(seen(0).is_empty(), "duplicate flags");
+        CAPS_EVENTS.expect(false);
+        CGEvent::set_flags(Some(&ev), CGEventFlags::empty());
+        assert!(seen(0).is_empty(), "our HID write");
+        CGEvent::set_flags(Some(&ev), CGEventFlags::MaskAlphaShift);
+        assert_eq!(seen(0), [LocalInput::Other], "immediate reversal");
     }
 
     #[test]

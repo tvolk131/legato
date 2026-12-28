@@ -1,152 +1,324 @@
-//! Caps Lock, shared by connected machines: one state, whichever keyboard changes it.
-//!
-//! Each machine watches its own Caps Lock and tells its peers when it changes; a peer
-//! that hears of a newer change sets its own to match, light and all. Every change
-//! carries a counter (a Lamport clock), so when two changes cross on the way, the
-//! newest wins on both machines, and a tie goes to the machine with the lower id.
+//! One Caps Lock across the desk. Every physical press counts, even when two
+//! keyboards toggle before either machine hears from the other. Native readback
+//! is never a source of presses.
 
-use legato_proto::Control;
+use std::collections::{BTreeMap, HashMap};
 
-/// How many reads of this machine's Caps Lock to wait for a peer's change to take
-/// effect here (setting it can lag: on Windows it's a key press) before taking what's
-/// read as a change of its own.
-const SETTLE_READS: u8 = 5;
+use legato_proto::{Control, MAX_CAPS_ORIGINS};
 
-/// This machine's Caps Lock, as shared with its peers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::MachineId;
+
+/// An established group wins over a new arrival. Break ties by lowest ID,
+/// including when two groups meet. A sender can only move up in priority
+/// (towards a smaller value), never back to a discarded proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Epoch {
+    solo: bool,
+    id: u128,
+}
+
+/// A random origin lives for one sharing run, across every reconnect. A restart
+/// can join with a fresh counter even if a survivor remembers the previous one.
+#[derive(Debug)]
 pub struct CapsLock {
-    on: bool,
-    /// The newest change seen, here or from a peer.
-    clock: u64,
-    /// Reads left to wait for a peer's change to show here.
-    settling: u8,
+    origin: u128,
+    epoch: u128,
+    initial_state: bool,
+    counters: BTreeMap<u128, u64>,
+    /// Which origin and epoch each live connection last announced.
+    links: HashMap<MachineId, (u128, Epoch)>,
 }
 
 impl CapsLock {
-    /// Starts from this machine's Caps Lock as it is.
-    pub fn new(on: bool) -> Self {
+    pub fn new(origin: u128, initial_state: bool) -> Self {
         Self {
-            on,
-            clock: 0,
-            settling: 0,
+            origin,
+            epoch: origin,
+            initial_state,
+            counters: BTreeMap::from([(origin, 0)]),
+            links: HashMap::new(),
         }
     }
 
     pub fn is_on(&self) -> bool {
-        self.on
+        self.counters
+            .values()
+            .fold(self.initial_state, |on, n| on ^ (n & 1 != 0))
     }
 
-    /// This machine's Caps Lock reads `on` now. If it changed, returns what to tell
-    /// the peers.
-    pub fn local(&mut self, on: bool) -> Option<Control> {
-        if on == self.on {
-            self.settling = 0;
-            return None;
-        }
-        if self.settling > 0 {
-            // A peer's change, still being set here.
-            self.settling -= 1;
-            return None;
-        }
-        self.on = on;
-        self.clock += 1;
-        Some(self.announce())
+    pub fn press(&mut self) {
+        *self.counters.get_mut(&self.origin).unwrap() += 1;
     }
 
-    /// What to tell a peer that just connected.
-    pub fn announce(&self) -> Control {
-        Control::CapsLock {
-            on: self.on,
-            clock: self.clock,
+    pub fn snapshot(&self) -> Control {
+        let mut counters = Vec::with_capacity(self.counters.len());
+        counters.push((self.origin, self.counters[&self.origin]));
+        counters.extend(
+            self.counters
+                .iter()
+                .filter(|&(&id, _)| id != self.origin)
+                .map(|(&id, &n)| (id, n)),
+        );
+        Control::CapsSnapshot {
+            epoch: self.epoch,
+            initial_state: self.initial_state,
+            counters,
         }
     }
 
-    /// A peer's Caps Lock is `on` as of its change `clock`; `peer_wins_ties` says
-    /// whose change wins when both are as new. Returns what to set this machine's
-    /// Caps Lock to, if the peer's is newer and different.
-    pub fn remote(&mut self, on: bool, clock: u64, peer_wins_ties: bool) -> Option<bool> {
-        let newer = clock > self.clock || (clock == self.clock && peer_wins_ties);
-        self.clock = self.clock.max(clock);
-        if !newer || on == self.on {
-            return None;
+    /// Until the peer knows this epoch send a self-contained update. Even a
+    /// press during the initial exchange must be usable before the next key.
+    pub fn progress(&self, to: MachineId) -> Control {
+        if self
+            .links
+            .get(&to)
+            .is_some_and(|&(_, epoch)| epoch.id == self.epoch)
+        {
+            Control::CapsProgress {
+                epoch: self.epoch,
+                presses: self.counters[&self.origin],
+            }
+        } else {
+            self.snapshot()
         }
-        self.on = on;
-        self.settling = SETTLE_READS;
-        Some(on)
+    }
+
+    pub fn disconnected(&mut self, peer: MachineId) {
+        self.links.remove(&peer);
+    }
+
+    /// Returns whether we learned anything to relay. Updating by maximum makes
+    /// duplicate snapshots, indirect routes and late progress harmless.
+    pub fn receive(&mut self, from: MachineId, msg: &Control) -> Result<bool, &'static str> {
+        match msg {
+            Control::CapsProgress { epoch, presses } => {
+                let Some(&(sender, announced)) = self.links.get(&from) else {
+                    return Ok(false);
+                };
+                if *epoch != self.epoch || *epoch != announced.id {
+                    return Ok(false);
+                }
+                let count = self.counters.get_mut(&sender).unwrap();
+                let changed = *presses > *count;
+                *count = (*count).max(*presses);
+                Ok(changed)
+            }
+            Control::CapsSnapshot {
+                epoch,
+                initial_state,
+                counters,
+            } => self.merge(from, *epoch, *initial_state, counters),
+            _ => Err("expected a Caps Lock message"),
+        }
+    }
+
+    fn merge(
+        &mut self,
+        from: MachineId,
+        epoch: u128,
+        initial_state: bool,
+        counters: &[(u128, u64)],
+    ) -> Result<bool, &'static str> {
+        // The frame decoder already checks unique origins and epoch membership.
+        let Some(&(sender, _)) = counters.first() else {
+            return Err("empty Caps Lock snapshot");
+        };
+        let incoming = Epoch {
+            solo: counters.len() == 1,
+            id: epoch,
+        };
+        if sender == self.origin {
+            return Err("peer reused our Caps Lock origin");
+        }
+        if let Some(&(id, previous)) = self.links.get(&from) {
+            if sender != id {
+                return Err("Caps Lock origin changed on a live connection");
+            }
+            if incoming > previous {
+                return Ok(false);
+            }
+        }
+        if self.epoch == epoch && self.initial_state != initial_state {
+            return Err("conflicting Caps Lock baseline");
+        }
+        if counters
+            .iter()
+            .any(|&(id, n)| id == self.origin && n > self.counters[&id])
+        {
+            return Err("peer advanced our Caps Lock counter");
+        }
+        let new = counters
+            .iter()
+            .filter(|(id, _)| !self.counters.contains_key(id))
+            .count();
+        if self.counters.len() + new > MAX_CAPS_ORIGINS {
+            return Err("too many Caps Lock origins");
+        }
+
+        // Each origin only ever counts its own presses, independent of baseline.
+        let current = Epoch {
+            solo: self.counters.len() == 1,
+            id: self.epoch,
+        };
+        let adopt = incoming < current;
+        if adopt {
+            self.epoch = epoch;
+            self.initial_state = initial_state;
+        }
+        self.links.insert(from, (sender, incoming));
+        let mut changed = adopt || new != 0;
+        for &(id, n) in counters {
+            let count = self.counters.entry(id).or_default();
+            if n > *count {
+                *count = n;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
-    /// Delivers `msg` (from a machine whose id is lower when `from_lower`) to `to`.
-    fn deliver(to: &mut CapsLock, msg: &Control, from_lower: bool) -> Option<bool> {
-        match *msg {
-            Control::CapsLock { on, clock } => to.remote(on, clock, from_lower),
-            _ => None,
-        }
+    const PC: MachineId = MachineId(1);
+    const MAC: MachineId = MachineId(2);
+
+    fn exchange(pc: &mut CapsLock, mac: &mut CapsLock) {
+        let (a, b) = (pc.snapshot(), mac.snapshot());
+        pc.receive(MAC, &b).unwrap();
+        mac.receive(PC, &a).unwrap();
+        pc.receive(MAC, &mac.snapshot()).unwrap();
+        mac.receive(PC, &pc.snapshot()).unwrap();
+        assert_eq!(pc.epoch, mac.epoch);
+        assert_eq!(pc.counters, mac.counters);
+        assert_eq!(pc.is_on(), mac.is_on());
+    }
+
+    fn pair() -> (CapsLock, CapsLock) {
+        let mut pc = CapsLock::new(10, false);
+        let mut mac = CapsLock::new(20, true);
+        exchange(&mut pc, &mut mac);
+        assert!(!pc.is_on());
+        (pc, mac)
     }
 
     #[test]
-    fn a_change_here_is_told_to_peers_and_set_there() {
-        let (mut pc, mut mac) = (CapsLock::new(false), CapsLock::new(false));
-        assert_eq!(pc.local(false), None, "no change, nothing to say");
-        let msg = pc.local(true).unwrap();
-        assert_eq!(deliver(&mut mac, &msg, true), Some(true));
-        // Setting it there reads back as no change: nothing echoes.
-        assert_eq!(mac.local(true), None);
-        assert_eq!(deliver(&mut mac, &msg, true), None, "already on");
-    }
-
-    #[test]
-    fn a_peers_change_that_takes_a_moment_to_show_here_isnt_sent_back() {
-        let mut mac = CapsLock::new(false);
-        let msg = CapsLock::new(false).local(true).unwrap();
-        assert_eq!(deliver(&mut mac, &msg, true), Some(true));
-        // Still reading off for a little while: not a change of its own.
-        for _ in 0..3 {
-            assert_eq!(mac.local(false), None);
-        }
-        assert_eq!(mac.local(true), None, "now it shows");
-        // If it never shows (it couldn't be set), what's read wins in the end.
-        let _ = deliver(&mut mac, &CapsLock::new(true).local(false).unwrap(), true);
-        let sent = (0..10).find_map(|_| mac.local(true));
-        assert_matches!(sent, Some(Control::CapsLock { on: true, .. }));
-    }
-
-    #[test]
-    fn on_connecting_both_settle_on_the_same_state() {
-        // Neither has changed it since starting: the lower id's state wins.
-        let (mut low, mut high) = (CapsLock::new(true), CapsLock::new(false));
-        let (from_low, from_high) = (low.announce(), high.announce());
-        assert_eq!(deliver(&mut high, &from_low, true), Some(true));
-        assert_eq!(deliver(&mut low, &from_high, false), None);
-        assert_eq!((low.is_on(), high.is_on()), (true, true));
-        // A change made since wins over a connecting peer's older state.
-        let mut changed = CapsLock::new(false);
-        let _ = changed.local(true);
+    fn crossing_presses_cancel_and_a_fast_reversal_counts_immediately() {
+        let (mut pc, mut mac) = pair();
+        pc.press();
+        mac.press();
+        let (a, b) = (pc.progress(MAC), mac.progress(PC));
         assert_eq!(
-            deliver(&mut changed, &CapsLock::new(false).announce(), true),
-            None
+            a,
+            Control::CapsProgress {
+                epoch: 10,
+                presses: 1
+            }
         );
-        assert!(changed.is_on());
+        assert!(mac.receive(PC, &a).unwrap());
+        assert!(pc.receive(MAC, &b).unwrap());
+        assert!(!pc.is_on() && !mac.is_on());
+        mac.press();
+        assert!(pc.receive(MAC, &mac.progress(PC)).unwrap());
+        assert!(pc.is_on() && mac.is_on());
+        assert!(!pc.receive(MAC, &b).unwrap());
+        assert!(!pc.receive(MAC, &mac.progress(PC)).unwrap());
+        assert!(pc.is_on());
     }
 
     #[test]
-    fn crossing_changes_end_up_the_same_on_both() {
-        let (mut low, mut high) = (CapsLock::new(false), CapsLock::new(true));
-        // Each changes before hearing of the other's change.
-        let from_low = low.local(true).unwrap();
-        let from_high = high.local(false).unwrap();
-        let _ = deliver(&mut high, &from_low, true);
-        let _ = deliver(&mut low, &from_high, false);
-        assert_eq!(low.is_on(), high.is_on(), "both agree");
-        assert!(low.is_on(), "the lower id's change wins the tie");
-        // Once that shows on both, the next change, on either, is newer than both.
-        assert_eq!(high.local(true), None);
-        let msg = high.local(false).unwrap();
-        assert_eq!(deliver(&mut low, &msg, false), Some(false));
+    fn joining_press_arrives_before_agreement_and_stale_progress_is_ignored() {
+        let mut pc = CapsLock::new(10, false);
+        let mut mac = CapsLock::new(20, false);
+        pc.receive(MAC, &mac.snapshot()).unwrap();
+        mac.press();
+        assert!(pc.receive(MAC, &mac.progress(PC)).unwrap());
+        assert!(pc.is_on());
+        exchange(&mut pc, &mut mac);
+        assert!(
+            !pc.receive(
+                MAC,
+                &Control::CapsProgress {
+                    epoch: 20,
+                    presses: 2
+                }
+            )
+            .unwrap()
+        );
+        assert!(pc.is_on());
+    }
+
+    #[test]
+    fn replaying_a_discarded_snapshot_cannot_rebind_a_live_sender() {
+        let mut pc = CapsLock::new(10, false);
+        let mut mac = CapsLock::new(20, false);
+        let old = mac.snapshot();
+        exchange(&mut pc, &mut mac);
+        assert!(!pc.receive(MAC, &old).unwrap());
+        mac.press();
+        assert!(pc.receive(MAC, &mac.progress(PC)).unwrap());
+        assert!(pc.is_on());
+    }
+
+    #[test]
+    fn disconnected_presses_merge_and_a_restart_inherits_the_existing_epoch() {
+        let (mut pc, mut mac) = pair();
+        pc.disconnected(MAC);
+        mac.disconnected(PC);
+        pc.press();
+        mac.press();
+        mac.press();
+        exchange(&mut pc, &mut mac);
+        assert!(mac.is_on());
+        let stale = pc.progress(MAC);
+        mac.disconnected(PC);
+        assert!(!mac.receive(PC, &stale).unwrap());
+        let mut restarted = CapsLock::new(1, false);
+        exchange(&mut restarted, &mut mac);
+        assert_eq!(restarted.epoch, 10);
+        assert!(restarted.is_on());
+        restarted.press();
+        assert!(mac.receive(PC, &restarted.progress(MAC)).unwrap());
+        assert!(!mac.is_on());
+    }
+
+    #[test]
+    fn three_machines_merge_indirect_and_direct_copies_once() {
+        let (mut pc, mut mac) = pair();
+        let mut third = CapsLock::new(5, true);
+        let other = MachineId(3);
+        third.receive(MAC, &mac.snapshot()).unwrap();
+        mac.receive(other, &third.snapshot()).unwrap();
+        pc.receive(MAC, &mac.snapshot()).unwrap();
+        third.press();
+        assert!(mac.receive(other, &third.progress(MAC)).unwrap());
+        assert!(pc.receive(MAC, &mac.snapshot()).unwrap());
+        assert!(!pc.receive(other, &third.snapshot()).unwrap());
+        assert!(pc.is_on() && mac.is_on() && third.is_on());
+        assert!(!mac.receive(PC, &pc.snapshot()).unwrap());
+    }
+
+    #[test]
+    fn rejecting_a_conflicting_snapshot_leaves_the_link_and_counters_intact() {
+        let (mut pc, mut mac) = pair();
+        let before = pc.snapshot();
+        for counters in [vec![(30, 1), (10, 0)], vec![(20, 1), (10, u64::MAX)]] {
+            assert!(
+                pc.receive(
+                    MAC,
+                    &Control::CapsSnapshot {
+                        epoch: 10,
+                        initial_state: false,
+                        counters
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(pc.snapshot(), before);
+        mac.press();
+        assert!(pc.receive(MAC, &mac.progress(PC)).unwrap());
     }
 }
