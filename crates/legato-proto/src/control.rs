@@ -8,31 +8,85 @@ use crate::audio::Signal;
 use crate::features::{AUDIO, DISPLAY, FILES, Feature, INPUT, LAYOUT, Negotiated};
 use crate::{Control, DecodeError, MAX_FRAME_LEN};
 
-impl Control {
-    pub fn feature(&self) -> Feature {
-        match self {
-            Self::Enter { .. }
-            | Self::Leave
-            | Self::Key { .. }
-            | Self::Button { .. }
-            | Self::Scroll { .. }
-            | Self::Yield
-            | Self::CapsSnapshot { .. }
-            | Self::CapsProgress { .. }
-            | Self::ControlMode(_) => INPUT,
-            Self::Screens(_) | Self::Placement { .. } => LAYOUT,
-            Self::Audio(_) => AUDIO,
-            Self::FileCancel { .. } => FILES,
-            Self::ExtendRequest { .. }
-            | Self::Extended { .. }
-            | Self::CursorShape { .. }
-            | Self::ExtendStop { .. }
-            | Self::Keyframe { .. }
-            | Self::ExtendResize { .. }
-            | Self::ExtendArrange { .. } => DISPLAY,
-        }
-    }
+// Each row doubles as a match pattern on encode and a constructor on decode.
+// Postcard writes tuple fields without a count, including () and (value,).
+macro_rules! control_kinds {
+    (
+        $(($feature:ident, $kind:literal) => $variant:ident $args:tt $(via $read:ident)?,)+
+        $audio:ident { $($id:literal => $signal:ident $(via $read_signal:ident)?,)* }
+    ) => {
+        impl Control {
+            pub fn feature(&self) -> Feature {
+                match self {
+                    $(Self::$variant { .. } => $feature,)*
+                    Self::Audio(_) => $audio,
+                }
+            }
 
+            fn encode_with_header(&self, header: Header) -> Result<Vec<u8>, DecodeError> {
+                match self {
+                    $(Self::$variant $args => header.frame($kind, control_kinds!(fields $args)),)*
+                    $(Self::Audio(Signal::$signal(value)) => header.frame($id, value),)*
+                }
+            }
+
+            fn decode_body(feature: Feature, kind: u16, body: &[u8]) -> Result<Self, DecodeError> {
+                match (feature, kind) {
+                    $(($feature, $kind) => {
+                        let control_kinds!(fields $args) = control_kinds!(read body $($read)?)?;
+                        Ok(Self::$variant $args)
+                    },)*
+                    $(($audio, $id) => {
+                        let value = control_kinds!(read body $($read_signal)?)?;
+                        Ok(Self::Audio(Signal::$signal(value)))
+                    },)*
+                    _ => Err(DecodeError::Control("unknown kind for negotiated feature")),
+                }
+            }
+        }
+    };
+    (fields { $($field:ident),* }) => { ($($field,)*) };
+    (fields ($value:ident)) => { $value };
+    (read $body:ident) => { fields($body) };
+    (read $body:ident $read:ident) => { $read($body) };
+}
+
+// Permanent kind IDs and payload fields in wire order. A custom reader can
+// bound variable-length data before allocating it.
+control_kinds! {
+    (INPUT, 1) => Enter { visit, seq, pos },
+    (INPUT, 2) => Leave {},
+    (INPUT, 3) => Key { usage, down },
+    (INPUT, 4) => Button { visit, seq, button, down, pos },
+    (INPUT, 5) => Scroll { visit, seq, pos, scroll },
+    (INPUT, 6) => Yield {},
+    // Kind 7 was the input v2 last-writer-wins lock.
+    (INPUT, 8) => ControlMode(mode),
+    (INPUT, 9) => CapsSnapshot { epoch, initial_state, counters } via snapshot_fields,
+    (INPUT, 10) => CapsProgress { epoch, presses },
+
+    (LAYOUT, 1) => Screens(screens),
+    (LAYOUT, 2) => Placement { offset },
+    (FILES, 1) => FileCancel { batch },
+
+    (DISPLAY, 1) => ExtendRequest { request, generation },
+    (DISPLAY, 2) => Extended { generation, bounds },
+    (DISPLAY, 3) => CursorShape { generation, shape },
+    (DISPLAY, 4) => ExtendStop { generation, reason },
+    (DISPLAY, 5) => Keyframe { generation, track },
+    (DISPLAY, 6) => ExtendResize { generation, request },
+    (DISPLAY, 7) => ExtendArrange { generation, origin, picture },
+
+    AUDIO {
+        1 => Offer,
+        2 => Accept,
+        3 => Started,
+        4 => Stop,
+        5 => Output via output_label,
+    }
+}
+
+impl Control {
     /// Encode a complete frame, including its length, in a single buffer.
     pub fn encode(&self, features: Negotiated) -> Result<Vec<u8>, DecodeError> {
         let feature = self.feature();
@@ -40,64 +94,8 @@ impl Control {
         let version = features
             .version(feature)
             .ok_or(DecodeError::Control("unsupported outbound feature version"))?;
-        let header = Header { feature, version };
-        match self {
-            Self::Enter { visit, seq, pos } => header.frame(1, (visit, seq, pos)),
-            Self::Leave => header.frame(2, ()),
-            Self::Key { usage, down } => header.frame(3, (usage, down)),
-            Self::Button {
-                visit,
-                seq,
-                button,
-                down,
-                pos,
-            } => header.frame(4, (visit, seq, button, down, pos)),
-            Self::Scroll {
-                visit,
-                seq,
-                pos,
-                scroll,
-            } => header.frame(5, (visit, seq, pos, scroll)),
-            Self::Yield => header.frame(6, ()),
-            Self::ControlMode(mode) => header.frame(8, mode),
-            Self::CapsSnapshot {
-                epoch,
-                initial_state,
-                counters,
-            } => {
-                check_counters(*epoch, counters)?;
-                header.frame(9, (epoch, initial_state, counters))
-            }
-            Self::CapsProgress { epoch, presses } => header.frame(10, (epoch, presses)),
-            Self::Screens(screens) => header.frame(1, screens),
-            Self::Placement { offset } => header.frame(2, offset),
-            Self::Audio(Signal::Output(label)) => {
-                check_label(label)?;
-                header.frame(5, label)
-            }
-            Self::Audio(Signal::Offer(id)) => header.frame(1, id),
-            Self::Audio(Signal::Accept(id)) => header.frame(2, id),
-            Self::Audio(Signal::Started(id)) => header.frame(3, id),
-            Self::Audio(Signal::Stop(id)) => header.frame(4, id),
-            Self::FileCancel { batch } => header.frame(1, batch),
-            Self::ExtendRequest {
-                request,
-                generation,
-            } => header.frame(1, (request, generation)),
-            Self::Extended { generation, bounds } => header.frame(2, (generation, bounds)),
-            Self::CursorShape { generation, shape } => header.frame(3, (generation, shape)),
-            Self::ExtendStop { generation, reason } => header.frame(4, (generation, reason)),
-            Self::Keyframe { generation, track } => header.frame(5, (generation, track)),
-            Self::ExtendResize {
-                generation,
-                request,
-            } => header.frame(6, (generation, request)),
-            Self::ExtendArrange {
-                generation,
-                origin,
-                picture,
-            } => header.frame(7, (generation, origin, picture)),
-        }
+        self.validate()?;
+        self.encode_with_header(Header { feature, version })
     }
 
     /// Decode a single bounded frame without its length prefix. Unnegotiated
@@ -119,130 +117,46 @@ impl Control {
         if version != agreed {
             return Err(DecodeError::Control("unexpected feature version"));
         }
-        let msg = match (feature, kind) {
-            (INPUT, 1) => {
-                let (visit, seq, pos) = fields(body)?;
-                Self::Enter { visit, seq, pos }
-            }
-            (INPUT, 2) => {
-                fields::<()>(body)?;
-                Self::Leave
-            }
-            (INPUT, 3) => {
-                let (usage, down) = fields(body)?;
-                Self::Key { usage, down }
-            }
-            (INPUT, 4) => {
-                let (visit, seq, button, down, pos) = fields(body)?;
-                Self::Button {
-                    visit,
-                    seq,
-                    button,
-                    down,
-                    pos,
-                }
-            }
-            (INPUT, 5) => {
-                let (visit, seq, pos, scroll) = fields(body)?;
-                Self::Scroll {
-                    visit,
-                    seq,
-                    pos,
-                    scroll,
-                }
-            }
-            (INPUT, 6) => {
-                fields::<()>(body)?;
-                Self::Yield
-            }
-            // Kind 7 was the input v2 last-writer-wins lock.
-            (INPUT, 8) => Self::ControlMode(fields(body)?),
-            (INPUT, 9) => {
-                // Bound the Postcard sequence before allocating from its length.
-                let ((epoch, initial_state, len), mut rest) =
-                    postcard::take_from_bytes::<(u128, bool, usize)>(body)?;
-                if len > crate::MAX_CAPS_ORIGINS {
-                    return Err(DecodeError::Control("too many Caps Lock origins"));
-                }
-                let mut counters = Vec::with_capacity(len);
-                for _ in 0..len {
-                    let (entry, tail) = postcard::take_from_bytes(rest)?;
-                    counters.push(entry);
-                    rest = tail;
-                }
-                fields::<()>(rest)?;
-                check_counters(epoch, &counters)?;
-                Self::CapsSnapshot {
-                    epoch,
-                    initial_state,
-                    counters,
-                }
-            }
-            (INPUT, 10) => {
-                let (epoch, presses) = fields(body)?;
-                Self::CapsProgress { epoch, presses }
-            }
-            (LAYOUT, 1) => Self::Screens(fields(body)?),
-            (LAYOUT, 2) => Self::Placement {
-                offset: fields(body)?,
-            },
-            (AUDIO, 5) => {
-                if body.len() > crate::audio::MAX_LABEL_BYTES + 3 {
-                    return Err(DecodeError::Control("oversized audio output"));
-                }
-                let label = fields(body)?;
-                check_label(&label)?;
-                Self::Audio(Signal::Output(label))
-            }
-            (AUDIO, 1) => Self::Audio(Signal::Offer(fields(body)?)),
-            (AUDIO, 2) => Self::Audio(Signal::Accept(fields(body)?)),
-            (AUDIO, 3) => Self::Audio(Signal::Started(fields(body)?)),
-            (AUDIO, 4) => Self::Audio(Signal::Stop(fields(body)?)),
-            (FILES, 1) => Self::FileCancel {
-                batch: fields(body)?,
-            },
-            (DISPLAY, 1) => {
-                let (request, generation) = fields(body)?;
-                Self::ExtendRequest {
-                    request,
-                    generation,
-                }
-            }
-            (DISPLAY, 2) => {
-                let (generation, bounds) = fields(body)?;
-                Self::Extended { generation, bounds }
-            }
-            (DISPLAY, 3) => {
-                let (generation, shape) = fields(body)?;
-                Self::CursorShape { generation, shape }
-            }
-            (DISPLAY, 4) => {
-                let (generation, reason) = fields(body)?;
-                Self::ExtendStop { generation, reason }
-            }
-            (DISPLAY, 5) => {
-                let (generation, track) = fields(body)?;
-                Self::Keyframe { generation, track }
-            }
-            (DISPLAY, 6) => {
-                let (generation, request) = fields(body)?;
-                Self::ExtendResize {
-                    generation,
-                    request,
-                }
-            }
-            (DISPLAY, 7) => {
-                let (generation, origin, picture) = fields(body)?;
-                Self::ExtendArrange {
-                    generation,
-                    origin,
-                    picture,
-                }
-            }
-            _ => return Err(DecodeError::Control("unknown kind for negotiated feature")),
-        };
+        let msg = Self::decode_body(feature, kind, body)?;
+        msg.validate()?;
         Ok(Some(msg))
     }
+
+    fn validate(&self) -> Result<(), DecodeError> {
+        match self {
+            Self::CapsSnapshot {
+                epoch, counters, ..
+            } => check_counters(*epoch, counters),
+            Self::Audio(Signal::Output(label)) => check_label(label),
+            _ => Ok(()),
+        }
+    }
+}
+
+type SnapshotFields = (u128, bool, Vec<(u128, u64)>);
+
+fn snapshot_fields(body: &[u8]) -> Result<SnapshotFields, DecodeError> {
+    // Bound the Postcard sequence before allocating from its length.
+    let ((epoch, initial_state, len), mut rest) =
+        postcard::take_from_bytes::<(u128, bool, usize)>(body)?;
+    if len > crate::MAX_CAPS_ORIGINS {
+        return Err(DecodeError::Control("too many Caps Lock origins"));
+    }
+    let mut counters = Vec::with_capacity(len);
+    for _ in 0..len {
+        let (entry, tail) = postcard::take_from_bytes(rest)?;
+        counters.push(entry);
+        rest = tail;
+    }
+    fields::<()>(rest)?;
+    Ok((epoch, initial_state, counters))
+}
+
+fn output_label(body: &[u8]) -> Result<Option<String>, DecodeError> {
+    if body.len() > crate::audio::MAX_LABEL_BYTES + 3 {
+        return Err(DecodeError::Control("oversized audio output"));
+    }
+    fields(body)
 }
 
 struct Header {
