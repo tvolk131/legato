@@ -119,7 +119,7 @@ struct Preferences: Decodable, Equatable {
     var remap = true
     var invertWheel = false
     var pushDistance = 30.0
-    /// The controlling device's id (or id prefix), if only one device may control.
+    /// The controlling device's full ID, if only one device may control.
     var controller: String?
     /// This Mac keyboard's own key mappings.
     var keyMappings: [KeyMapping] = []

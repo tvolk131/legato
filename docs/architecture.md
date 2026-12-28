@@ -65,7 +65,7 @@ controller loses permission. Work already handed to the OS can still finish.
 Both sides apply the control policy to outgoing and incoming input. Policy
 edits advance the saved clock at least one step, even within a second. The
 highest clock wins. For equal clocks a designated controller wins over
-follow-input, then the lexicographically greater ID or prefix wins. Relaying a
+follow-input, then the lexicographically greater full endpoint ID wins. Relaying a
 winning setting preserves its clock. A later change can select either mode.
 Clock skew can still affect which independent edit wins.
 

@@ -54,13 +54,8 @@ fn source(value: &str) -> Result<(&str, f32)> {
 
 // Sharing private system audio must not rely on a partial name search.
 fn paired(net: &Net, name: &str) -> Result<legato_net::PairedPeer> {
-    let peer = crate::find_paired(net, name)?;
-    ensure!(
-        peer.name.to_lowercase() == name.to_lowercase()
-            || peer.id.to_string().starts_with(&name.to_lowercase()),
-        "use the full paired device name or a unique device ID prefix for audio"
-    );
-    Ok(peer)
+    crate::find_paired(&net.paired_peers(), name, false)
+        .context("use the full paired device name or a unique device ID prefix for audio")
 }
 
 impl Options {

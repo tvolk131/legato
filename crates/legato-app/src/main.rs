@@ -117,7 +117,7 @@ pub enum Message {
     RemoveKeyMapping(legato_engine::config::KeyMapping),
     InvertWheel(bool),
     Autostart(bool),
-    ControlMode(Option<String>),
+    ControlMode(Option<EndpointId>),
     Clipboard(bool),
     SendFiles(EndpointId),
     FilesPicked(EndpointId, Vec<std::path::PathBuf>),

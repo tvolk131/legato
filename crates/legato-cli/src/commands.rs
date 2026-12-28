@@ -11,7 +11,7 @@ use legato_proto::{Os, format_pairing_code};
 use n0_future::StreamExt;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
-use legato_engine::config::{self, Neighbor};
+use legato_engine::config::{self, Position};
 use legato_engine::local_screens;
 
 use crate::{find_paired, start_engine};
@@ -178,14 +178,8 @@ async fn confirm(attempt: PairAttempt, stdin: &mut Lines<BufReader<Stdin>>) -> R
 pub async fn unpair(home: &Option<PathBuf>, query: &str) -> Result<()> {
     let engine = start_engine(home).await?;
     let net = engine.net();
-    let peer = find_paired(net, query)?;
-    net.unpair(&peer.id)?;
-    let dir = net.store().dir().to_path_buf();
-    let mut config = config::load(&dir)?;
-    let id = peer.id.to_string();
-    if config.forget_neighbor(&id) {
-        config::save(&dir, &config)?;
-    }
+    let peer = find_paired(&net.paired_peers(), query, true)?;
+    engine.forget(peer.id)?;
     println!("Forgot \"{}\". Unpair on the other device too.", peer.name);
     net.clone().shutdown().await;
     Ok(())
@@ -201,7 +195,7 @@ pub async fn layout(
 ) -> Result<()> {
     let engine = start_engine(home).await?;
     let net = engine.net();
-    let peer = find_paired(net, query)?;
+    let peer = find_paired(&net.paired_peers(), query, true)?;
     let screens = local_screens();
     if display == 0 || display > screens.displays.len() {
         bail!(
@@ -210,19 +204,17 @@ pub async fn layout(
             screens.displays.len()
         );
     }
-    let dir = net.store().dir().to_path_buf();
-    let mut config = config::load(&dir)?;
-    let id = peer.id.to_string();
-    config.forget_neighbor(&id);
-    config.neighbors.push(Neighbor {
-        peer: id,
-        side,
-        display,
-        align,
-        nudge,
-        offset: None,
-    });
-    config::save(&dir, &config)?;
+    engine.update_config(|config| {
+        config.neighbors.insert(
+            peer.id,
+            Position::Anchored {
+                side,
+                display,
+                align,
+                nudge,
+            },
+        );
+    })?;
     let side = match side {
         Side::Left => "left of",
         Side::Right => "right of",
@@ -233,7 +225,7 @@ pub async fn layout(
         "\"{}\" now sits {side} display {display} ({}). Saved to {}.",
         peer.name,
         screens.displays[display - 1].name,
-        config::path(&dir).display()
+        config::path(engine.dir()).display()
     );
     net.clone().shutdown().await;
     Ok(())
@@ -293,16 +285,18 @@ pub async fn doctor(home: &Option<PathBuf>) -> Result<()> {
     if paired.is_empty() {
         println!("  none (run `legato pair`)");
     }
-    let config = config::load(net.store().dir())?;
+    let config = engine.config();
     for p in &paired {
-        let id = p.id.to_string();
-        let position = config
-            .neighbors
-            .iter()
-            .find(|n| id.starts_with(&n.peer))
-            .map_or("no position set".to_string(), |n| {
-                format!("{:?} display {} ({:?})", n.side, n.display, n.align).to_lowercase()
-            });
+        let position = match config.neighbors.get(&p.id) {
+            Some(Position::Absolute { top_left: [x, y] }) => format!("top-left at ({x}, {y})"),
+            Some(Position::Anchored {
+                side,
+                display,
+                align,
+                nudge,
+            }) => format!("{side:?} display {display} ({align:?}, nudge {nudge})").to_lowercase(),
+            None => "no position set".into(),
+        };
         let reach = reachability(net, p.id).await;
         println!(
             "  {} ({}, {}): {position}; {reach}",

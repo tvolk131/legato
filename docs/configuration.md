@@ -32,6 +32,34 @@ Prefer the app's controls for ordinary edits. TOML sections and defaults are
 defined in [`config.rs`](../crates/legato-engine/src/config.rs); unknown fields are
 rejected. Pairing and settings survive replacing the application binary.
 
+### Device IDs and placement
+
+`legato layout` and `legato unpair` accept a device name or a unique ID prefix.
+Both commands check all pairings, including offline devices. If more than one
+device matches, use a full ID from the error message.
+
+Settings version 2 stores the full endpoint ID for each neighbor and for the
+designated controller. With no `controller` in `[control]`, control follows input.
+An unavailable controller stays selected until you change it or a newer policy
+arrives. Each `[neighbor.<full ID>]` table has one position.
+
+- `kind = "anchored"` comes from `legato layout`. It uses `side`, a one-based
+  `display` number, and optional `align` and `nudge` along the shared edge.
+- `kind = "absolute"` comes from the arrangement editor. It stores the top-left
+  of the peer's display group in desk units, such as `top_left = [416.0, 1440.0]`.
+
+On first load, Legato saves the unversioned file as `legato.toml.v1.bak` and
+replaces `legato.toml` atomically. An existing backup is preserved.
+An old `offset` takes precedence over its accompanying anchor fields. Device
+prefixes must identify one paired device, or for the controller, one paired
+device or this computer. Full IDs survive even when the device is unpaired.
+Legato leaves the file untouched and reports an error if a prefix is ambiguous
+or unknown, two entries refer to the same device, or the version is unsupported.
+For a prefix error, replace the prefix with the full ID from `peers.json` or the
+device's own settings. Older Legato versions cannot read version 2. To
+downgrade, quit Legato, set aside the new settings and copy the original backup
+back to `legato.toml`. The backup contains the settings from the first upgrade.
+
 ## Transfers
 
 Explicit sends and Windows edge drops save to the user's `Downloads/Legato`

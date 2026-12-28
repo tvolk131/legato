@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 #[test]
 fn settings_edit_only_the_requested_field_and_reject_invalid_values() {
     let mut c = Config::default();
-    c.control.controller = Some("peer".into());
+    let peer: EndpointId = "5866666666666666666666666666666666666666666666666666666666666666"
+        .parse()
+        .unwrap();
+    c.control.controller = Some(peer);
     let mut edit = |key: &str, value: Value| -> Result<()> {
         let command = serde_json::from_value(json!({"action":"setting","key":key,"value":value}))?;
         let Command::Setting(setting) = command else {
@@ -17,8 +20,11 @@ fn settings_edit_only_the_requested_field_and_reject_invalid_values() {
     assert!(edit("push_distance", json!(-1)).is_err());
     assert!(edit("remap", json!("auto")).is_err());
     edit("remap", json!(false)).unwrap();
+    assert!(edit("controller", json!("586666")).is_err());
+    edit("controller", json!(peer.to_string())).unwrap();
     assert!(!c.clipboard.enabled);
-    assert_eq!(c.control.controller.as_deref(), Some("peer"));
+    assert_eq!(json!(settings(&c))["controller"], peer.to_string());
+    let before = c.control.updated_at;
     assert_eq!(c.keys.remap, Remap::None);
     let command =
         serde_json::from_value(json!({"action":"setting","key":"controller","value":null}))
@@ -28,6 +34,7 @@ fn settings_edit_only_the_requested_field_and_reject_invalid_values() {
     };
     setting.apply(&mut c).unwrap();
     assert!(c.control.controller.is_none());
+    assert!(c.control.updated_at > before);
 }
 
 #[test]

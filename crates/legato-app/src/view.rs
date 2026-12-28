@@ -749,26 +749,16 @@ fn key_mapping_dialog(m: &Model) -> iced_m3::Dialog<'_, Message> {
 
 fn control_mode(m: &Model, width: f32) -> Element<'_, Message> {
     use iced_m3::menu::{SelectOption, select};
-    let this = m.this.id.to_string();
     let mut choices = vec![
         (None, "Any device".to_string()),
-        (Some(this.clone()), "Only this device".to_string()),
+        (Some(m.this.id), "Only this device".to_string()),
     ];
     for p in &m.desktop.paired {
-        choices.push((
-            Some(p.device.id.to_string()),
-            format!("Only {}", p.device.name),
-        ));
+        choices.push((Some(p.device.id), format!("Only {}", p.device.name)));
     }
-    // Normalise a stored id prefix to the full id it matches.
-    let selected = m.config.control.controller.as_ref().map(|c| {
-        std::iter::once(this.clone())
-            .chain(m.desktop.paired.iter().map(|p| p.device.id.to_string()))
-            .find(|id| id.starts_with(c.as_str()))
-            .unwrap_or_else(|| c.clone())
-    });
-    if !choices.iter().any(|(value, _)| value == &selected) {
-        choices.push((selected.clone(), "Unavailable device".into()));
+    let selected = m.config.control.controller;
+    if !choices.iter().any(|(value, _)| *value == selected) {
+        choices.push((selected, "Unavailable device".into()));
     }
     select(
         "Control from",

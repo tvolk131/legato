@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use legato_net::{AudioOffer, EndpointId, Net, NetConfig, PathKind};
 use legato_proto::{Os, Screens};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -150,7 +150,7 @@ impl Engine {
         };
         let lock = lock(&dir)?;
         let net = Net::start(net_config).await?;
-        let config = config::load(&dir)?;
+        let config = config::load(&net)?;
         let mut desktop = desktop::State {
             known: load_known_screens(&dir),
             ..Default::default()
@@ -305,14 +305,20 @@ impl Engine {
         mode: legato_proto::ControlMode,
         current: impl FnOnce() -> bool,
     ) -> Result<()> {
+        // A wire policy can be relayed through machines with different pairings.
+        // Never expand a prefix against the receiver's local list.
+        let controller = mode
+            .controller
+            .as_deref()
+            .map(str::parse::<EndpointId>)
+            .transpose()
+            .context("expected a full controller ID from peer")?;
         self.update_config(|c| {
-            // A deterministic order on values also survives relaying through a
-            // third peer. No need to persist a separate origin or bump the clock.
+            // EndpointId orders bytes just like their canonical hex strings.
             if current()
-                && (mode.updated_at, &mode.controller)
-                    > (c.control.updated_at, &c.control.controller)
+                && (mode.updated_at, controller) > (c.control.updated_at, c.control.controller)
             {
-                c.control.controller = mode.controller;
+                c.control.controller = controller;
                 c.control.updated_at = mode.updated_at;
             }
         })
@@ -659,6 +665,11 @@ pub fn describe(status: &Status, name_of: impl Fn(&EndpointId) -> String) -> Opt
 fn assert_engine_is_send_sync() {
     fn check<T: Send + Sync>() {}
     check::<Engine>();
+}
+
+#[cfg(test)]
+fn test_id(n: u8) -> EndpointId {
+    iroh::SecretKey::from_bytes(&[n; 32]).public()
 }
 
 #[cfg(test)]
