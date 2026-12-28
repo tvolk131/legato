@@ -17,11 +17,7 @@ struct SettingsView: View {
 
     private var settings: Preferences { model.state.settings }
 
-    /// The full id of the configured controller, which settings may store as a prefix.
-    private var controller: String {
-        guard let saved = settings.controller else { return "" }
-        return ([model.state.id] + model.state.paired.map(\.id)).first { $0.hasPrefix(saved) } ?? saved
-    }
+    private var controller: String { settings.controller ?? "" }
 
     var body: some View {
         Form {

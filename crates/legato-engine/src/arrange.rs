@@ -1,18 +1,17 @@
 //! Building the shared layout from connected peers and `legato.toml`.
 
-use legato_core::{Align, Layout, MachineId};
+use legato_core::{Layout, MachineId};
 use legato_net::EndpointId;
 use legato_proto::{Point, Rect, Screens};
 
-use crate::config::{Config, Neighbor};
+use crate::config::{Config, Position};
 
 pub mod snap;
 
 /// A connected peer, as the layout needs it.
 pub struct ConnectedPeer<'a> {
     pub machine: MachineId,
-    /// The peer's id, as text (config entries match on a prefix).
-    pub id: String,
+    pub id: EndpointId,
     pub name: &'a str,
     pub screens: &'a Screens,
     /// Where the peer has placed this machine (this machine's desk origin in its desk
@@ -39,48 +38,49 @@ fn build_layout(
     let mut layout = Layout::new(local.clone());
     let mut problems = Vec::new();
     for peer in peers {
-        let neighbor = config.neighbors.iter().find(|n| n.is_for(&peer.id));
-        if neighbor.is_none()
-            && let Some(o) = peer.placed_us_at
-        {
-            // Mirror the peer's arrangement: it put us at `o`, so it sits at `-o`.
-            layout.set_machine(peer.machine, peer.screens.clone(), Point::new(-o.x, -o.y));
-            continue;
-        }
-        let Some(neighbor) = neighbor else {
-            // Editors show unplaced devices with native drag or menu instructions.
-            if !report_missing {
-                continue;
+        let Some(&position) = config.neighbors.get(&peer.id) else {
+            if let Some(o) = peer.placed_us_at {
+                // Mirror the peer's arrangement: it put us at `o`, so it sits at `-o`.
+                layout.set_machine(peer.machine, peer.screens.clone(), Point::new(-o.x, -o.y));
+            } else if report_missing {
+                problems.push(format!(
+                    "\"{}\" has no position yet, so the cursor can't reach it. Run e.g. \
+                     `legato layout \"{}\" --side below --display 2`.",
+                    peer.name, peer.name
+                ));
             }
-            problems.push(format!(
-                "\"{}\" has no position yet, so the cursor can't reach it. Run e.g. \
-                 `legato layout \"{}\" --side below --display 2`.",
-                peer.name, peer.name
-            ));
             continue;
         };
-        let placed = match neighbor.offset {
-            Some([x, y]) => layout.place_at(peer.machine, peer.screens.clone(), Point::new(x, y)),
-            None => {
-                neighbor.display >= 1
-                    && layout.place_next_to_local(
-                        peer.machine,
-                        peer.screens.clone(),
-                        neighbor.display - 1,
-                        neighbor.side,
-                        neighbor.align,
-                        neighbor.nudge,
-                    )
+        let placed = match position {
+            Position::Absolute { top_left: [x, y] } => {
+                layout.place_at(peer.machine, peer.screens.clone(), Point::new(x, y))
+            }
+            Position::Anchored {
+                display,
+                side,
+                align,
+                nudge,
+            } => {
+                if !(1..=local.displays.len()).contains(&display) {
+                    problems.push(format!(
+                        "\"{}\" is set to sit next to display {display}, but this machine has {} display(s). \
+                         See `legato doctor`.",
+                        peer.name, local.displays.len()
+                    ));
+                    continue;
+                }
+                layout.place_next_to_local(
+                    peer.machine,
+                    peer.screens.clone(),
+                    display - 1,
+                    side,
+                    align,
+                    nudge,
+                )
             }
         };
         if !placed {
-            problems.push(format!(
-                "\"{}\" is set to sit next to display {}, but this machine has {} display(s). \
-                 See `legato doctor`.",
-                peer.name,
-                neighbor.display,
-                local.displays.len()
-            ));
+            problems.push(format!("\"{}\" has no displays to place.", peer.name));
         }
     }
     (layout, problems)
@@ -134,7 +134,7 @@ impl Editor {
             .enumerate()
             .map(|(i, p)| ConnectedPeer {
                 machine: MachineId(i as u32 + 1),
-                id: p.id.to_string(),
+                id: p.id,
                 name: p.name,
                 screens: p.screens,
                 placed_us_at: p.placed_us_at,
@@ -182,7 +182,7 @@ impl Editor {
     }
 
     /// Where peer `id` lands when dropped with its top-left at `top_left`, if anywhere.
-    pub fn snap(&self, id: EndpointId, top_left: Point) -> Option<snap::Snapped> {
+    pub fn snap(&self, id: EndpointId, top_left: Point) -> Option<Point> {
         let b = self.peers.iter().find(|p| p.id == id)?.bounds()?;
         snap::snap(
             &self.local,
@@ -192,17 +192,13 @@ impl Editor {
 }
 
 /// Saves where the arrangement editor put peer `id`, replacing any earlier position.
-pub fn place(config: &mut Config, id: EndpointId, snapped: snap::Snapped) {
-    let id = id.to_string();
-    config.forget_neighbor(&id);
-    config.neighbors.push(Neighbor {
-        peer: id,
-        side: snapped.side,
-        display: snapped.display + 1,
-        align: Align::Center,
-        nudge: 0.0,
-        offset: Some([snapped.top_left.x, snapped.top_left.y]),
-    });
+pub fn place(config: &mut Config, id: EndpointId, top_left: Point) {
+    config.neighbors.insert(
+        id,
+        Position::Absolute {
+            top_left: [top_left.x, top_left.y],
+        },
+    );
 }
 
 #[cfg(test)]
@@ -211,7 +207,7 @@ mod tests {
     use legato_proto::{Display, Point, Rect};
 
     use super::*;
-    use crate::config::Neighbor;
+    use crate::test_id as id;
 
     fn display(x: f64, w: f64, h: f64, primary: bool, ui: f64) -> Display {
         Display {
@@ -239,27 +235,29 @@ mod tests {
             native_per_desk: 1.0,
         };
         let config = Config {
-            neighbors: vec![Neighbor {
-                peer: "abc".into(),
-                side: Side::Below,
-                display: 2,
-                align: Align::Center,
-                nudge: 0.0,
-                offset: None,
-            }],
+            neighbors: [(
+                id(1),
+                Position::Anchored {
+                    side: Side::Below,
+                    display: 2,
+                    align: Align::Center,
+                    nudge: 0.0,
+                },
+            )]
+            .into(),
             ..Default::default()
         };
         let peers = [
             ConnectedPeer {
                 machine: MachineId(1),
-                id: "abcdef".into(),
+                id: id(1),
                 name: "MacBook",
                 screens: &mac,
                 placed_us_at: None,
             },
             ConnectedPeer {
                 machine: MachineId(2),
-                id: "zzz".into(),
+                id: id(2),
                 name: "Laptop",
                 screens: &mac,
                 placed_us_at: None,
@@ -294,7 +292,7 @@ mod tests {
         // Windows put the Mac's origin at (416, 1440) in its desk space.
         let peer = [ConnectedPeer {
             machine: MachineId(1),
-            id: "win".into(),
+            id: id(1),
             name: "PC",
             screens: &windows,
             placed_us_at: Some(Point::new(416.0, 1440.0)),
@@ -315,19 +313,21 @@ mod tests {
             native_per_desk: 1.0,
         };
         let config = Config {
-            neighbors: vec![Neighbor {
-                peer: "a".into(),
-                side: Side::Right,
-                display: 3,
-                align: Align::Center,
-                nudge: 0.0,
-                offset: None,
-            }],
+            neighbors: [(
+                id(1),
+                Position::Anchored {
+                    side: Side::Right,
+                    display: 3,
+                    align: Align::Center,
+                    nudge: 0.0,
+                },
+            )]
+            .into(),
             ..Default::default()
         };
         let peer = [ConnectedPeer {
             machine: MachineId(1),
-            id: "a".into(),
+            id: id(1),
             name: "Peer",
             screens: &local,
             placed_us_at: None,
@@ -349,7 +349,8 @@ mod tests {
             ],
             native_per_desk: 1.0,
         };
-        let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let offline = id(8);
+        let id = id(7);
         let peers = [EditorPeer {
             id,
             name: "PC",
@@ -357,15 +358,16 @@ mod tests {
             placed_us_at: None,
         }];
         let mut config = Config {
-            // A blank entry must not count as this peer's position, or be removed.
-            neighbors: vec![Neighbor {
-                peer: String::new(),
-                side: Side::Below,
-                display: 1,
-                align: Align::Center,
-                nudge: 0.0,
-                offset: None,
-            }],
+            neighbors: [(
+                offline,
+                Position::Anchored {
+                    side: Side::Below,
+                    display: 1,
+                    align: Align::Center,
+                    nudge: 0.0,
+                },
+            )]
+            .into(),
             ..Default::default()
         };
 
@@ -379,8 +381,7 @@ mod tests {
 
         // Dropped just above the Mac: it lands flush against the top edge.
         let snapped = editor.snap(id, Point::new(-1000.0, -1500.0)).unwrap();
-        assert_eq!(snapped.side, Side::Above);
-        assert_eq!(snapped.top_left.y, -1440.0);
+        assert_eq!(snapped.y, -1440.0);
         place(&mut config, id, snapped);
         place(&mut config, id, snapped);
         assert_eq!(config.neighbors.len(), 2, "replaced, not added twice");
@@ -390,9 +391,10 @@ mod tests {
         assert!(editor.problems.is_empty(), "{:?}", editor.problems);
         assert_eq!(editor.peers[0].bounds().unwrap().bottom(), 0.0);
 
-        assert!(config.forget_neighbor(&id.to_string()));
-        assert!(!config.forget_neighbor(&id.to_string()));
-        assert_eq!(config.neighbors.len(), 1);
-        assert!(config.neighbors[0].peer.is_empty());
+        assert!(matches!(
+            config.neighbors[&offline],
+            Position::Anchored { .. }
+        ));
+        assert!(matches!(config.neighbors[&id], Position::Absolute { .. }));
     }
 }

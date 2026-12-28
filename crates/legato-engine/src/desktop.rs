@@ -207,7 +207,7 @@ pub enum Setting {
     Remap(bool),
     InvertWheel(bool),
     PushDistance(f64),
-    Controller(Option<String>),
+    Controller(Option<EndpointId>),
 }
 
 impl Setting {
@@ -286,7 +286,7 @@ impl Engine {
             s.refresh(&self.net);
         });
         self.update_config(|c| {
-            c.forget_neighbor(&id.to_string());
+            c.neighbors.remove(&id);
         })
         .context("Device forgotten, but its saved display position couldn't be removed")
     }

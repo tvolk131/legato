@@ -154,7 +154,7 @@ pub(crate) async fn run(
 ) -> Result<()> {
     platform::check_permissions()?;
     let mut screen_updates = ctx.engine.screen_updates();
-    let own_id = ctx.engine.net().id().to_string();
+    let own_id = ctx.engine.net().id();
     let mut config = ctx.config.borrow_and_update().clone();
 
     // Being driven: inject on a thread of its own.
@@ -594,7 +594,7 @@ pub(crate) async fn run(
         if layout_changed {
             let (layout, problems) = peers.arrange(&local, &config);
             layout_now = layout;
-            let driving = if config.control.allows(&own_id) {
+            let driving = if config.control.allows(own_id) {
                 for problem in problems {
                     ctx.status(Status::LayoutProblem(problem));
                 }

@@ -36,10 +36,10 @@ impl Peer {
 /// The policy advertised to a peer also determines whether we accept its input.
 fn announce_mode(session: &Session, config: &Config) -> bool {
     session.send(Control::ControlMode(ControlMode {
-        controller: config.control.controller.clone(),
+        controller: config.control.controller.map(|id| id.to_string()),
         updated_at: config.control.updated_at,
     }));
-    config.control.allows(&session.peer.to_string())
+    config.control.allows(session.peer)
 }
 
 pub(super) struct Peers {
@@ -166,7 +166,7 @@ impl Peers {
             .values()
             .map(|p| ConnectedPeer {
                 machine: p.machine,
-                id: p.session.peer.to_string(),
+                id: p.session.peer,
                 name: &p.session.remote.name,
                 screens: &p.screens,
                 placed_us_at: p.placed_us_at,
@@ -174,8 +174,7 @@ impl Peers {
             .collect();
         let (layout, problems) = arrange::build(local, &connected, config);
         for p in self.by_id.values() {
-            let id = p.session.peer.to_string();
-            let ours = config.neighbors.iter().any(|n| n.is_for(&id));
+            let ours = config.neighbors.contains_key(&p.session.peer);
             let offset = ours
                 .then(|| layout.machine(p.machine).map(|m| m.offset))
                 .flatten();

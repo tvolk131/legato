@@ -1,22 +1,26 @@
 //! `legato.toml`: where other machines sit, and behaviour tweaks.
 
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use legato_core::{Align, KeyRemap, Side, keymap};
+use legato_net::{EndpointId, Net};
 use legato_proto::Os;
 use serde::{Deserialize, Serialize};
 
+mod legacy;
+
 pub const FILE: &str = "legato.toml";
+const VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Where paired machines sit relative to this one's displays. Only needed on the
-    /// machine whose keyboard and mouse you use.
-    #[serde(rename = "neighbor", skip_serializing_if = "Vec::is_empty")]
-    pub neighbors: Vec<Neighbor>,
+    /// One position per endpoint, including machines that are currently offline.
+    #[serde(rename = "neighbor", skip_serializing_if = "BTreeMap::is_empty")]
+    pub neighbors: BTreeMap<EndpointId, Position>,
     pub switching: Switching,
     pub keys: Keys,
     pub scrolling: Scrolling,
@@ -195,19 +199,17 @@ impl Extend {
 #[serde(default, deny_unknown_fields)]
 pub struct Control {
     /// Unset: whichever machine's keyboard and mouse you use takes over. Set: only the
-    /// machine with this id (or id prefix) controls the others.
+    /// machine with this full id controls the others.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub controller: Option<String>,
+    pub controller: Option<EndpointId>,
     /// When this was last changed, in seconds since the Unix epoch.
     pub updated_at: u64,
 }
 
 impl Control {
     /// Whether the machine with this id may drive others.
-    pub fn allows(&self, id: &str) -> bool {
-        self.controller
-            .as_deref()
-            .is_none_or(|c| !c.is_empty() && id.starts_with(c))
+    pub fn allows(&self, id: EndpointId) -> bool {
+        self.controller.is_none_or(|controller| controller == id)
     }
 }
 
@@ -224,44 +226,24 @@ impl Default for Clipboard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Neighbor {
-    /// The peer's id (or a unique prefix of it).
-    pub peer: String,
-    /// Which side of `display` the peer sits on.
-    pub side: Side,
-    /// This machine's display it sits next to: 1-based, counted left to right as listed
-    /// by `legato doctor`.
-    pub display: usize,
-    #[serde(default)]
-    pub align: Align,
-    /// Shift along the shared edge, in desk units (roughly the OS's scaled pixels).
-    #[serde(default)]
-    pub nudge: f64,
-    /// Exact position of the peer's top-left corner in desk units, relative to this
-    /// machine's desktop origin. Set by the arrangement editor; overrides `side`,
-    /// `display`, `align` and `nudge`, which then only describe it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offset: Option<[f64; 2]>,
-}
-
-impl Neighbor {
-    /// Whether this entry is for the peer with this full id. An empty `peer` matches
-    /// nothing, rather than every peer.
-    pub fn is_for(&self, id: &str) -> bool {
-        !self.peer.is_empty() && id.starts_with(&self.peer)
-    }
-}
-
-impl Config {
-    /// Drops the saved position of the peer with this full id. Returns whether one was
-    /// saved.
-    pub fn forget_neighbor(&mut self, id: &str) -> bool {
-        let before = self.neighbors.len();
-        self.neighbors.retain(|n| !n.is_for(id));
-        self.neighbors.len() != before
-    }
+/// A CLI anchor follows its display. The arrangement editor saves an exact position.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Position {
+    Anchored {
+        /// Local display number, counted from 1 as listed by `legato doctor`.
+        display: usize,
+        side: Side,
+        #[serde(default)]
+        align: Align,
+        /// Shift along the shared edge in desk units.
+        #[serde(default)]
+        nudge: f64,
+    },
+    Absolute {
+        /// Top-left of the peer's bounding box, in this machine's desk units.
+        top_left: [f64; 2],
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -390,19 +372,48 @@ pub fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-pub fn load(dir: &Path) -> Result<Config> {
+/// Read under the engine's state-directory lock, before any pairing changes.
+pub fn load(net: &Net) -> Result<Config> {
+    load_from(net.store().dir(), net.id(), &net.store().peer_ids())
+}
+
+pub(crate) fn load_from(
+    dir: &Path,
+    local: EndpointId,
+    paired: &HashSet<EndpointId>,
+) -> Result<Config> {
     let path = path(dir);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let reading = || format!("reading {}", path.display());
+    let mut document: toml::Table = toml::from_str(&text).with_context(reading)?;
+    match document.remove("version") {
+        Some(toml::Value::Integer(VERSION)) => document.try_into().with_context(reading),
+        Some(version) => bail!(
+            "unsupported settings version {version} in {}",
+            path.display()
+        ),
+        None => {
+            let config = legacy::migrate(document, local, paired).with_context(reading)?;
+            // Preserve the original (including comments) for a downgrade. Both
+            // writes are atomic under the same state-directory lock.
+            let backup = dir.join("legato.toml.v1.bak");
+            if !backup.try_exists()? {
+                save_atomic(&backup, text.as_bytes())?;
+            }
+            save(dir, &config)?;
+            Ok(config)
+        }
     }
 }
 
-pub fn save(dir: &Path, config: &Config) -> Result<()> {
+pub(crate) fn save(dir: &Path, config: &Config) -> Result<()> {
     let path = path(dir);
     let text = format!(
-        "# Legato settings. See `legato layout --help`.\n\n{}",
+        "# Legato settings. See `legato layout --help`.\nversion = {VERSION}\n\n{}",
         toml::to_string_pretty(config)?
     );
     save_atomic(&path, text.as_bytes())
@@ -428,53 +439,28 @@ pub(crate) fn save_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_id as id;
 
     #[test]
-    fn parses_the_documented_example() {
-        let config: Config = toml::from_str(
-            r#"
-            [[neighbor]]
-            peer = "k3j4h5"
-            side = "below"
-            display = 2
-
-            [switching]
-            push_distance = 20
-
-            [keys]
-            remap = "none"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(
-            config.neighbors,
-            [Neighbor {
-                peer: "k3j4h5".into(),
-                side: Side::Below,
-                display: 2,
-                align: Align::Center,
-                nudge: 0.0,
-                offset: None,
-            }]
-        );
-        assert_eq!(config.switching.push_distance, 20.0);
-        assert_eq!(config.keys.remap, Remap::None);
-        assert!(!config.scrolling.invert_wheel);
-    }
-
-    #[test]
-    fn round_trips_and_defaults_when_empty() {
+    fn round_trips_both_positions_and_defaults_when_empty() {
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(config, Config::default());
         let mut config = Config::default();
-        config.neighbors.push(Neighbor {
-            peer: "abc".into(),
-            side: Side::Right,
-            display: 1,
-            align: Align::Start,
-            nudge: -12.5,
-            offset: Some([416.0, 1440.0]),
-        });
+        config.neighbors.insert(
+            id(1),
+            Position::Absolute {
+                top_left: [416.0, 1440.0],
+            },
+        );
+        config.neighbors.insert(
+            id(2),
+            Position::Anchored {
+                side: Side::Right,
+                display: 1,
+                align: Align::Start,
+                nudge: -12.5,
+            },
+        );
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
@@ -482,10 +468,10 @@ mod tests {
     #[test]
     fn control_mode_allows_everyone_or_just_the_controller() {
         let mut control = Control::default();
-        assert!(control.allows("abcd"));
-        control.controller = Some("ab".into());
-        assert!(control.allows("abcd"));
-        assert!(!control.allows("zzzz"));
+        assert!(control.allows(id(1)) && control.allows(id(2)));
+        control.controller = Some(id(1));
+        assert!(control.allows(id(1)));
+        assert!(!control.allows(id(2)));
     }
 
     #[test]

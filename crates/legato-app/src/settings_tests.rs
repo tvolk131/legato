@@ -146,7 +146,8 @@ async fn transfer_failures_survive_navigation_and_success_until_dismissed() {
 
 #[tokio::test]
 async fn local_settings_preserve_a_newer_peer_policy_before_the_ui_refreshes() {
-    let (dir, mut app) = app().await;
+    let (_dir, mut app) = app().await;
+    let peer = iroh::SecretKey::from_bytes(&[11; 32]).public();
     let messages = [
         Message::Remap(false),
         Message::InvertWheel(true),
@@ -157,7 +158,7 @@ async fn local_settings_preserve_a_newer_peer_policy_before_the_ui_refreshes() {
     for (n, message) in messages.into_iter().enumerate() {
         app.engine
             .update_config(|c| {
-                c.control.controller = Some("peer".into());
+                c.control.controller = Some(peer);
                 c.control.updated_at = 100 + n as u64;
             })
             .unwrap();
@@ -166,10 +167,13 @@ async fn local_settings_preserve_a_newer_peer_policy_before_the_ui_refreshes() {
         }
         let _ = app.update(message);
         let config = app.engine.config();
-        assert_eq!(config.control.controller.as_deref(), Some("peer"));
+        assert_eq!(config.control.controller, Some(peer));
         assert_eq!(config.control.updated_at, 100 + n as u64);
         assert_eq!(app.model.config, config);
-        assert_eq!(legato_engine::config::load(dir.path()).unwrap(), config);
+        assert_eq!(
+            legato_engine::config::load(app.engine.net()).unwrap(),
+            config
+        );
     }
     let config = app.engine.config();
     assert_eq!(config.keys.remap, Remap::None);
@@ -181,6 +185,7 @@ async fn local_settings_preserve_a_newer_peer_policy_before_the_ui_refreshes() {
 #[tokio::test]
 async fn config_subscription_refreshes_the_ui_without_overwriting_drafts() {
     let (_dir, mut app) = app().await;
+    let peer = iroh::SecretKey::from_bytes(&[11; 32]).public();
     let mut stream = std::pin::pin!(config_stream(&EngineRef(app.engine.clone())));
     let next = timeout(Duration::from_secs(5), stream.next())
         .await
@@ -194,7 +199,7 @@ async fn config_subscription_refreshes_the_ui_without_overwriting_drafts() {
     let _ = app.update(Message::DisplayOptionsChanged(options.clone()));
     app.engine
         .update_config(|c| {
-            c.control.controller = Some("peer".into());
+            c.control.controller = Some(peer);
             c.control.updated_at = 200;
             c.extend.stats = true;
         })
@@ -207,7 +212,7 @@ async fn config_subscription_refreshes_the_ui_without_overwriting_drafts() {
     let _ = app.update(Message::InvertWheel(true));
     let _ = app.update(queued);
     assert_eq!(app.model.config, app.engine.config());
-    assert_eq!(app.model.config.control.controller.as_deref(), Some("peer"));
+    assert_eq!(app.model.config.control.controller, Some(peer));
     assert_eq!(app.model.push_distance, Some(65.0));
     assert_eq!(app.model.display_options, Some(options));
     let _ = app.update(Message::SaveSettings);
@@ -265,7 +270,7 @@ async fn choosing_a_controller_always_advances_the_latest_policy() {
     app.engine
         .update_config(|c| c.control.updated_at = future)
         .unwrap();
-    let _ = app.update(Message::ControlMode(Some("local".into())));
+    let _ = app.update(Message::ControlMode(Some(app.engine.net().id())));
     assert_eq!(app.engine.config().control.updated_at, future + 1);
     let _ = app.update(Message::ControlMode(None));
     assert_eq!(app.engine.config().control.updated_at, future + 2);
@@ -278,14 +283,15 @@ async fn failed_unpair_keeps_the_device_and_its_arrangement_for_retry() {
     let (dir, mut app) = app_with_peers(&[id]).await;
     app.engine
         .update_config(|c| {
-            c.neighbors.push(legato_engine::config::Neighbor {
-                peer: id.to_string(),
-                side: legato_core::Side::Below,
-                display: 1,
-                align: Default::default(),
-                nudge: 0.0,
-                offset: None,
-            })
+            c.neighbors.insert(
+                id,
+                legato_engine::config::Position::Anchored {
+                    side: legato_core::Side::Below,
+                    display: 1,
+                    align: Default::default(),
+                    nudge: 0.0,
+                },
+            );
         })
         .unwrap();
     let before = app.engine.config();
@@ -313,18 +319,19 @@ async fn failed_unpair_keeps_the_device_and_its_arrangement_for_retry() {
 #[tokio::test]
 async fn unpair_requires_confirmation_and_removes_only_the_selected_peer() {
     let peers = [7, 8].map(|n| iroh::SecretKey::from_bytes(&[n; 32]).public());
-    let (dir, mut app) = app_with_peers(&peers).await;
+    let (_dir, mut app) = app_with_peers(&peers).await;
     for id in peers {
         app.engine
             .update_config(|c| {
-                c.neighbors.push(legato_engine::config::Neighbor {
-                    peer: id.to_string(),
-                    side: legato_core::Side::Below,
-                    display: 1,
-                    align: Default::default(),
-                    nudge: 0.0,
-                    offset: None,
-                })
+                c.neighbors.insert(
+                    id,
+                    legato_engine::config::Position::Anchored {
+                        side: legato_core::Side::Below,
+                        display: 1,
+                        align: Default::default(),
+                        nudge: 0.0,
+                    },
+                );
             })
             .unwrap();
     }
@@ -343,9 +350,9 @@ async fn unpair_requires_confirmation_and_removes_only_the_selected_peer() {
     assert!(!app.model.unpair_open);
     assert!(app.model.desktop.paired(&peers[0]).is_some());
     assert!(app.model.desktop.paired(&peers[1]).is_none());
-    let config = legato_engine::config::load(dir.path()).unwrap();
+    let config = legato_engine::config::load(app.engine.net()).unwrap();
     assert_eq!(config.neighbors.len(), 1);
-    assert_eq!(config.neighbors[0].peer, peers[0].to_string());
+    assert!(config.neighbors.contains_key(&peers[0]));
     let _ = app.update(Message::Unpair(peers[1]));
     assert!(!app.model.unpair_open);
 }
@@ -369,7 +376,7 @@ async fn watch_subscription_delivers_initial_and_latest_values_then_closes() {
 async fn key_mappings_are_added_from_a_key_press_replaced_and_removed() {
     use legato_core::keymap::usage;
     use legato_engine::config::{Key, KeyMapping, Target};
-    let (dir, mut app) = app().await;
+    let (_dir, mut app) = app().await;
     let window = iced::window::Id::unique();
     let viewer = iced::window::Id::unique();
     app.window = Some(window);
@@ -409,7 +416,7 @@ async fn key_mappings_are_added_from_a_key_press_replaced_and_removed() {
     add(&mut app, usage::FN);
     assert_eq!(app.model.config.keys.mappings, [mapping(usage::FN)]);
     assert_eq!(
-        legato_engine::config::load(dir.path()).unwrap(),
+        legato_engine::config::load(app.engine.net()).unwrap(),
         app.engine.config()
     );
 

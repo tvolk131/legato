@@ -12,7 +12,7 @@ use std::time::Duration;
 use iced_m3::Theme;
 use iced_test::simulator;
 use legato_core::keymap::usage;
-use legato_engine::config::{Config, Key, KeyMapping, Neighbor, Target};
+use legato_engine::config::{Config, Key, KeyMapping, Position, Target};
 use legato_engine::desktop::Connection;
 use legato_net::PathKind;
 use legato_proto::{Display, Os, Rect, Screens};
@@ -44,14 +44,15 @@ fn model(page: Page) -> Model {
         os: Some(Os::MacOs),
     };
     let mut config = Config::default();
-    config.neighbors.push(Neighbor {
-        peer: mac.id.to_string(),
-        side: legato_core::Side::Below,
-        display: 2,
-        align: legato_core::Align::Center,
-        nudge: 0.0,
-        offset: None,
-    });
+    config.neighbors.insert(
+        mac.id,
+        Position::Anchored {
+            side: legato_core::Side::Below,
+            display: 2,
+            align: legato_core::Align::Center,
+            nudge: 0.0,
+        },
+    );
     let mut known = HashMap::new();
     known.insert(
         mac.id,
@@ -614,7 +615,7 @@ fn discovery_and_offline_states_explain_how_to_connect() {
 #[test]
 fn control_mode_can_be_limited_to_one_device() {
     let m = model(Page::Settings);
-    let mac = m.desktop.paired[0].device.id.to_string();
+    let mac = m.desktop.paired[0].device.id;
     let mut ui = sized_simulator((1024.0, 1600.0), crate::view::root(&m));
     ui.click("Any device").unwrap();
     ui.click("Only Tommy's MacBook Pro").unwrap();
@@ -686,7 +687,7 @@ fn compact_device_rows_keep_identity_and_actions_readable() {
 }
 
 #[test]
-fn controller_picker_scales_and_preserves_saved_prefixes() {
+fn controller_picker_scales_and_preserves_unavailable_devices() {
     let mut m = model(Page::Settings);
     m.desktop.paired.extend((10..15).map(|n| Paired {
         device: Device {
@@ -696,7 +697,7 @@ fn controller_picker_scales_and_preserves_saved_prefixes() {
         },
         connection: Connection::Offline,
     }));
-    m.config.control.controller = Some(m.desktop.paired[0].device.id.to_string()[..12].into());
+    m.config.control.controller = Some(m.desktop.paired[0].device.id);
     let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
     snapshot_theme(&mut ui, "settings-compact-many-devices", true);
     let target = ui.click("Only Tommy's MacBook Pro").unwrap();
@@ -711,9 +712,8 @@ fn controller_picker_scales_and_preserves_saved_prefixes() {
     ui.click("Only Tommy's MacBook Pro").unwrap();
     ui.click("Only this device").unwrap();
     assert!(
-        ui.into_messages().any(
-            |msg| matches!(msg, Message::ControlMode(Some(id)) if id == m.this.id.to_string())
-        )
+        ui.into_messages()
+            .any(|msg| matches!(msg, Message::ControlMode(Some(id)) if id == m.this.id))
     );
 
     // A controller outside the popup's visible portion stays reachable by keyboard.
@@ -721,9 +721,9 @@ fn controller_picker_scales_and_preserves_saved_prefixes() {
     ui.click("Only Tommy's MacBook Pro").unwrap();
     ui.tap_key(iced::keyboard::key::Named::End);
     ui.tap_key(iced::keyboard::key::Named::Enter);
-    assert!(ui.into_messages().any(|msg| matches!(msg, Message::ControlMode(Some(id)) if id == m.desktop.paired.last().unwrap().device.id.to_string())));
+    assert!(ui.into_messages().any(|msg| matches!(msg, Message::ControlMode(Some(id)) if id == m.desktop.paired.last().unwrap().device.id)));
 
-    m.config.control.controller = Some("unavailable-controller".into());
+    m.config.control.controller = Some(id(99));
     let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
     assert!(ui.find("Unavailable device").is_ok());
     ui.click("Unavailable device").unwrap();

@@ -56,8 +56,8 @@ pub struct Settings {
     pub remap: bool,
     pub invert_wheel: bool,
     pub push_distance: f64,
-    /// The configured controller's id or id prefix, if one is set.
-    pub controller: Option<String>,
+    /// The configured controller's full ID, if one is set.
+    pub controller: Option<EndpointId>,
     /// This Mac keyboard's own key mappings, applied on top of [`Settings::remap`].
     pub key_mappings: Vec<KeyMappingView>,
 }
@@ -525,7 +525,7 @@ fn settings(config: &Config) -> Settings {
         remap: config.keys.remap == Remap::Auto,
         invert_wheel: config.scrolling.invert_wheel,
         push_distance: config.switching.push_distance,
-        controller: config.control.controller.clone(),
+        controller: config.control.controller,
         key_mappings,
     }
 }
