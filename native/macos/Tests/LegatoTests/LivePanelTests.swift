@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Synchronization
 import Testing
 @testable import Legato
@@ -6,6 +7,26 @@ import Testing
 /// Exercise the real command queue and JSON decoder with a recording transport.
 /// No engine, sharing, device enumeration or filesystem export.
 @Suite(.serialized) @MainActor struct LivePanelTests {
+    @Test func testMenuReopensAtItsLoadedHeightBeforeRefreshReturns() async {
+        _ = NSApplication.shared
+        let model = AppModel(bridge: Bridge { _ in Data(#"{"ok":true}"#.utf8) })
+        model.state.ready = true
+        model.menuVisible = true
+        let loaded = AudioPanel(selected: nil, outputs: [
+            .init(id: "mac", name: "MacBook Pro · MacBook Pro Speakers", remote: false, available: true),
+            .init(id: "pc", name: "Windows desktop · Awaiting approval", remote: true, available: true)
+        ], sources: [], remember: false, status: "Audio is off.")
+        model.audio = loaded
+        let height = NSHostingView(rootView: QuickControls(model: model)).fittingSize.height
+        model.menuVisible = false
+        model.menuVisible = true
+        // No await until after SwiftUI has measured the first frame.
+        #expect(model.audio == loaded)
+        let reopened = NSHostingView(rootView: QuickControls(model: model)).fittingSize.height
+        #expect(reopened == height)
+        await model.shutdown()
+    }
+
     @Test func testPickerVisibilityAndConsent() async throws {
         let sent = Mutex<[String]>([])
         let model = AppModel(bridge: Bridge { json in
@@ -30,7 +51,7 @@ import Testing
         model.selectOutput(id)
         model.selectOutput(nil) // Revoke before the watch acknowledges the selection.
         model.menuVisible = false
-        #expect(model.audio == nil)
+        #expect(model.audio?.outputs.first?.id == id)
         await model.shutdown()
         let commands = try sent.withLock { $0 }.map { json -> [String: String] in
             let object = try JSONDecoder().decode(AudioRequest.self, from: Data(json.utf8))

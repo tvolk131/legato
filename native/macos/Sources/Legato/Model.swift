@@ -304,7 +304,11 @@ nonisolated func diagnosticsChanged() {
         let reveal = next.reveal.flatMap { $0.sequence != state.reveal?.sequence ? $0 : nil }
         let readyChanged = next.ready != state.ready
         state = next
-        if readyChanged { updatePanels() }
+        if readyChanged {
+            updatePanels()
+            // Warm the menu once at startup, even when launched hidden.
+            if next.ready && !watchingAudio { audioCommand("refresh") }
+        }
         if let reveal {
             NSWorkspace.shared.activateFileViewerSelecting(reveal.paths.map { URL(fileURLWithPath: $0) })
         }
@@ -324,8 +328,9 @@ nonisolated func diagnosticsChanged() {
         if watchingAudio != showAudio {
             watchingAudio = showAudio
             legato_watch_audio(showAudio ? audioChanged : nil)
-            if !showAudio { audio = nil }
         }
+        // Keep the last layout while hidden. Opening still refreshes devices.
+        if !state.ready { audio = nil; audioError = nil }
         if refreshOutputs { audioCommand("refresh") }
         if watchingDiagnostics != showDiagnostics {
             watchingDiagnostics = showDiagnostics
@@ -335,9 +340,9 @@ nonisolated func diagnosticsChanged() {
     }
 
     fileprivate func readAudio() async {
-        guard watchingAudio else { return }
+        guard state.ready, !stopped else { return }
         do {
-            if let next = try await bridge.audio(), watchingAudio, next != audio { audio = next }
+            if let next = try await bridge.audio(), state.ready, !stopped, next != audio { audio = next }
         } catch { audioError = error.localizedDescription }
     }
 
@@ -379,7 +384,10 @@ nonisolated func diagnosticsChanged() {
         request["action"] = action
         command("audio", ["command": request]) { result in
             switch result {
-            case .success: self.audioError = nil
+            case .success:
+                self.audioError = nil
+                // A refresh or a final selection can finish after the menu closes.
+                if !self.watchingAudio { Task { await self.readAudio() } }
             case .failure(let error): self.audioError = error.localizedDescription
             }
         }

@@ -477,10 +477,17 @@ pub extern "C" fn legato_watch_audio(observer: Option<extern "C" fn()>) {
     });
 }
 
-/// Returns the latest mixer state, or JSON null after unsubscribing.
+/// Read the latest mixer state even without subscribing to live meter updates.
 #[unsafe(no_mangle)]
 pub extern "C" fn legato_audio_snapshot() -> *mut c_char {
-    let state = catch_unwind(|| Some(lock(&BRIDGE).as_ref()?.audio.as_ref()?.snapshot()));
+    let state = catch_unwind(|| {
+        let bridge = lock(&BRIDGE);
+        let b = bridge.as_ref()?;
+        Some(match &b.audio {
+            Some(watch) => watch.snapshot(),
+            None => b.engine.audio_updates().borrow().clone(),
+        })
+    });
     encoded(&state.unwrap_or_default())
 }
 
