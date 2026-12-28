@@ -598,100 +598,120 @@ mod tests {
     }
 
     #[test]
-    fn control_round_trips() {
-        let msgs = [
-            Control::FileCancel { batch: 42 },
-            Control::Screens(hello().screens),
-            Control::Placement { offset: None },
-            Control::ControlMode(ControlMode {
-                controller: Some("pc".into()),
-                updated_at: 7,
-            }),
-            Control::Enter {
-                visit: u32::MAX,
-                seq: 7,
-                pos: Point::new(10.5, 20.0),
-            },
-            Control::Leave,
-            Control::Key {
-                usage: 0x04,
-                down: true,
-            },
-            Control::Button {
-                visit: u32::MAX,
-                seq: 8,
-                button: Button::Right,
-                down: false,
-                pos: Point::new(1.0, 2.0),
-            },
-            Control::Scroll {
-                visit: u32::MAX,
-                seq: 9,
-                pos: Point::new(1.0, 2.0),
-                scroll: Scroll::Wheel { x: 0.0, y: -120.0 },
-            },
-            Control::Yield,
-            Control::ExtendRequest {
-                generation: 41,
-                request: ExtendRequest {
-                    width: 3840,
-                    height: 2160,
-                    hidpi: true,
-                    stream_width: 2560,
-                    stream_height: 1440,
-                    moving_width: 1920,
-                    moving_height: 1080,
-                    fps: 60,
-                    bitrate: 40_000_000,
-                },
-            },
-            Control::Extended {
-                generation: 41,
-                bounds: Rect::new(-1920.0, 0.0, 1920.0, 1080.0),
-            },
-            Control::ExtendStop {
-                generation: 41,
-                reason: "closed".into(),
-            },
-            Control::Keyframe {
-                generation: 41,
-                track: 1,
-            },
-            Control::ExtendResize {
-                generation: 41,
-                request: ExtendRequest {
-                    width: 2560,
-                    height: 1440,
-                    hidpi: true,
-                    stream_width: 0,
-                    stream_height: 0,
-                    moving_width: 0,
-                    moving_height: 0,
-                    fps: 120,
-                    bitrate: 30_000_000,
-                },
-            },
-            Control::ExtendArrange {
-                generation: 41,
-                origin: Point::new(-96.0, -1080.0),
-                picture: Rect::new(0.0, 0.0, 3840.0, 2160.0),
-            },
-            Control::CapsSnapshot {
-                epoch: u128::MAX,
-                initial_state: true,
-                counters: vec![(1, 0), (u128::MAX, u64::MAX)],
-            },
-            Control::CapsProgress {
-                epoch: u128::MAX,
-                presses: u64::MAX,
-            },
-        ];
-        for msg in msgs {
-            let frame = msg.encode(agreed()).unwrap();
+    fn protocol_17_control_frames() {
+        // Pin the header and Postcard field order independently of the codec.
+        fn check([feature, version, kind]: [u8; 3], msg: Control, body: impl Serialize) {
+            let mut frame = msg.encode(agreed()).unwrap();
             let len = u32::from_le_bytes(frame[..4].try_into().unwrap());
             assert_eq!(check_frame_len(len).unwrap(), frame.len() - 4);
+            assert_eq!(&frame[4..10], &[feature, 0, version, 0, kind, 0], "{msg:?}");
+            assert_eq!(&frame[10..], postcard::to_stdvec(&body).unwrap(), "{msg:?}");
             assert_eq!(Control::decode(&frame[4..], agreed()).unwrap(), Some(msg));
+            frame.push(0);
+            assert!(Control::decode(&frame[4..], agreed()).is_err());
         }
+
+        let visit = u32::MAX;
+        let seq = 7;
+        let pos = Point::new(10.5, 20.0);
+        let msg = Control::Enter { visit, seq, pos };
+        check([1, 3, 1], msg, (visit, seq, pos));
+        check([1, 3, 2], Control::Leave, ());
+        let usage = 4;
+        let down = true;
+        let msg = Control::Key { usage, down };
+        check([1, 3, 3], msg, (usage, down));
+        let button = Button::Right;
+        let down = false;
+        let msg = Control::Button {
+            visit,
+            seq,
+            button,
+            down,
+            pos,
+        };
+        check([1, 3, 4], msg, (visit, seq, button, down, pos));
+        let scroll = Scroll::Wheel { x: 0.0, y: -120.0 };
+        let msg = Control::Scroll {
+            visit,
+            seq,
+            pos,
+            scroll,
+        };
+        check([1, 3, 5], msg, (visit, seq, pos, scroll));
+        check([1, 3, 6], Control::Yield, ());
+        let mode = ControlMode {
+            controller: Some("pc".into()),
+            updated_at: 7,
+        };
+        check([1, 3, 8], Control::ControlMode(mode.clone()), mode);
+        let epoch = u128::MAX;
+        let presses = u64::MAX;
+        let counters = vec![(1, 0), (epoch, presses)];
+        let msg = Control::CapsSnapshot {
+            epoch,
+            initial_state: true,
+            counters: counters.clone(),
+        };
+        check([1, 3, 9], msg, (epoch, true, counters));
+        let msg = Control::CapsProgress { epoch, presses };
+        check([1, 3, 10], msg, (epoch, presses));
+
+        let screens = hello().screens;
+        check([2, 1, 1], Control::Screens(screens.clone()), screens);
+        for offset in [None, Some(pos)] {
+            check([2, 1, 2], Control::Placement { offset }, offset);
+        }
+        check([4, 1, 1], Control::FileCancel { batch: 42 }, 42u64);
+
+        let generation = 41;
+        let request = ExtendRequest {
+            width: 3840,
+            height: 2160,
+            hidpi: true,
+            stream_width: 2560,
+            stream_height: 1440,
+            moving_width: 1920,
+            moving_height: 1080,
+            fps: 60,
+            bitrate: 40_000_000,
+        };
+        let msg = Control::ExtendRequest {
+            request,
+            generation,
+        };
+        check([5, 2, 1], msg, (request, generation));
+        let bounds = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let msg = Control::Extended { generation, bounds };
+        check([5, 2, 2], msg, (generation, bounds));
+        let shape = CursorShape::Text;
+        let msg = Control::CursorShape { generation, shape };
+        check([5, 2, 3], msg, (generation, shape));
+        let msg = Control::ExtendStop {
+            generation,
+            reason: "closed".into(),
+        };
+        check([5, 2, 4], msg, (generation, "closed"));
+        let track = 1;
+        let msg = Control::Keyframe { generation, track };
+        check([5, 2, 5], msg, (generation, track));
+        let msg = Control::ExtendResize {
+            generation,
+            request,
+        };
+        check([5, 2, 6], msg, (generation, request));
+        let origin = Point::new(-96.0, -1080.0);
+        let picture = Rect::new(0.0, 0.0, 3840.0, 2160.0);
+        let msg = Control::ExtendArrange {
+            generation,
+            origin,
+            picture,
+        };
+        check([5, 2, 7], msg, (generation, origin, picture));
+
+        // Audio kinds 1 through 4 have frozen frames in audio.rs.
+        let output = Control::Audio(audio::Signal::Output(Some("Mic".into())));
+        check([6, 2, 5], output, Some("Mic"));
     }
 
     #[test]
@@ -728,7 +748,10 @@ mod tests {
             Err(DecodeError::Control(_))
         ));
         assert!(Control::decode(&[1, 0, 2, 0, 7, 0, 1, 1], agreed()).is_err());
-        assert!(Control::decode(&[1, 0, 3, 0, 7, 0, 1, 1], agreed()).is_err());
+        assert!(matches!(
+            Control::decode(&[1, 0, 3, 0, 7, 0, 1, 1], agreed()),
+            Err(DecodeError::Control("unknown kind for negotiated feature"))
+        ));
     }
 
     #[test]
