@@ -4,9 +4,20 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 use super::*;
+use legato_engine::config::Remap;
 
 async fn app() -> (tempfile::TempDir, App) {
+    app_with_peers(&[]).await
+}
+
+async fn app_with_peers(peers: &[EndpointId]) -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
+    let store = legato_net::Store::open(dir.path()).unwrap();
+    for id in peers {
+        store
+            .add_peer(*id, format!("Peer {id}"), legato_proto::Os::MacOs)
+            .unwrap();
+    }
     let engine = Engine::start(Some(dir.path().into()), "test")
         .await
         .unwrap();
@@ -41,7 +52,7 @@ async fn reopening_the_same_display_ignores_old_window_and_end_notifications() {
         Message::ViewerShowing(Some(1)),
         Message::ViewerSettled(old, 3),
         Message::WindowClosed(old),
-        Message::Status(Status::ExtendEnded {
+        Message::Notification(Notification::ExtendEnded {
             id: peer,
             generation: 1,
             reason: "old failure".into(),
@@ -54,7 +65,7 @@ async fn reopening_the_same_display_ignores_old_window_and_end_notifications() {
     assert_eq!(view.asked, (640, 360));
     assert!(!view.showing);
     assert_eq!(app.model.viewing, Some(peer));
-    let _ = app.update(Message::Status(Status::ExtendEnded {
+    let _ = app.update(Message::Notification(Notification::ExtendEnded {
         id: peer,
         generation: 2,
         reason: String::new(),
@@ -95,34 +106,22 @@ async fn the_first_picture_after_reopen_wakes_the_view_even_if_close_was_coalesc
 
 #[tokio::test]
 async fn transfer_failures_survive_navigation_and_success_until_dismissed() {
-    let (_dir, mut app) = app().await;
     let peer = iroh::SecretKey::from_bytes(&[11; 32]).public();
-    app.engine
-        .net()
-        .store()
-        .add_peer(peer, "Studio PC".into(), legato_proto::Os::Windows)
-        .unwrap();
-    app.refresh_paired();
-    let failure = Status::FileTransferFailed {
-        peer,
-        sending: true,
-        reason: "Disk full".into(),
-    };
+    let (_dir, mut app) = app_with_peers(&[peer]).await;
+    let failure =
+        Notification::TransferFailed("Couldn't send files to Studio PC: Disk full".into());
     for _ in 0..2 {
-        let _ = app.update(Message::Status(failure.clone()));
+        let _ = app.update(Message::Notification(failure.clone()));
     }
     assert_eq!(app.model.transfer_failures.len(), 1);
     let text = app.model.transfer_failures[0].clone();
     assert!(text.contains("Disk full") && text.contains("Studio PC"));
-    let _ = app.update(Message::Status(Status::FileTransferFailed {
-        peer,
-        sending: false,
-        reason: "Permission denied".into(),
-    }));
-    let _ = app.update(Message::Status(Status::FilesSent {
-        to: peer,
-        bytes: 42,
-    }));
+    let _ = app.update(Message::Notification(Notification::TransferFailed(
+        "Couldn't receive files from Studio PC: Permission denied".into(),
+    )));
+    let _ = app.update(Message::Notification(Notification::Notice(
+        "Sent 42 bytes to Studio PC".into(),
+    )));
     let _ = app.update(Message::DismissNotice);
     for page in [Page::Devices, Page::Settings, Page::Arrangement] {
         let _ = app.update(Message::Page(page));
@@ -132,9 +131,8 @@ async fn transfer_failures_survive_navigation_and_success_until_dismissed() {
     let _ = app.update(Message::DismissTransferFailure(text.clone()));
     assert_eq!(app.model.transfer_failures.len(), 1);
     assert!(app.model.transfer_failures[0].contains("receive files from"));
-    assert!(app.model.problems.is_empty());
     // A fresh occurrence of an acknowledged failure must be shown again.
-    let _ = app.update(Message::Status(failure));
+    let _ = app.update(Message::Notification(failure));
     assert_eq!(app.model.transfer_failures.len(), 2);
     // Immediate send failures use the same persistent feedback.
     let _ = app.update(Message::FilesPicked(peer, vec!["missing-file".into()]));
@@ -276,13 +274,8 @@ async fn choosing_a_controller_always_advances_the_latest_policy() {
 
 #[tokio::test]
 async fn failed_unpair_keeps_the_device_and_its_arrangement_for_retry() {
-    let (dir, mut app) = app().await;
     let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
-    app.engine
-        .net()
-        .store()
-        .add_peer(id, "Peer".into(), legato_proto::Os::MacOs)
-        .unwrap();
+    let (dir, mut app) = app_with_peers(&[id]).await;
     app.engine
         .update_config(|c| {
             c.neighbors.push(legato_engine::config::Neighbor {
@@ -295,13 +288,12 @@ async fn failed_unpair_keeps_the_device_and_its_arrangement_for_retry() {
             })
         })
         .unwrap();
-    app.refresh_paired();
     let before = app.engine.config();
     let blocker = dir.path().join("peers.tmp");
     std::fs::create_dir(&blocker).unwrap();
     let _ = app.update(Message::Unpair(id));
     let _ = app.update(Message::ConfirmUnpair(true));
-    assert!(app.model.paired(&id).is_some());
+    assert!(app.model.desktop.paired(&id).is_some());
     assert_eq!(app.engine.config(), before);
     assert!(
         app.model
@@ -314,20 +306,15 @@ async fn failed_unpair_keeps_the_device_and_its_arrangement_for_retry() {
     std::fs::remove_dir(blocker).unwrap();
     let _ = app.update(Message::Unpair(id));
     let _ = app.update(Message::ConfirmUnpair(true));
-    assert!(app.model.paired(&id).is_none());
+    assert!(app.model.desktop.paired(&id).is_none());
     assert!(app.engine.config().neighbors.is_empty());
 }
 
 #[tokio::test]
 async fn unpair_requires_confirmation_and_removes_only_the_selected_peer() {
-    let (dir, mut app) = app().await;
     let peers = [7, 8].map(|n| iroh::SecretKey::from_bytes(&[n; 32]).public());
+    let (dir, mut app) = app_with_peers(&peers).await;
     for id in peers {
-        app.engine
-            .net()
-            .store()
-            .add_peer(id, format!("Peer {id}"), legato_proto::Os::MacOs)
-            .unwrap();
         app.engine
             .update_config(|c| {
                 c.neighbors.push(legato_engine::config::Neighbor {
@@ -341,22 +328,21 @@ async fn unpair_requires_confirmation_and_removes_only_the_selected_peer() {
             })
             .unwrap();
     }
-    app.refresh_paired();
     let before = app.engine.config();
     let _ = app.update(Message::Unpair(peers[0]));
     assert!(app.model.unpair_open);
-    assert_eq!(app.model.paired.len(), 2);
+    assert_eq!(app.model.desktop.paired.len(), 2);
     let _ = app.update(Message::ConfirmUnpair(false));
     assert!(!app.model.unpair_open);
     // A stale confirm after cancellation must not remove anything.
     let _ = app.update(Message::ConfirmUnpair(true));
-    assert_eq!(app.model.paired.len(), 2);
+    assert_eq!(app.model.desktop.paired.len(), 2);
     assert_eq!(app.engine.config(), before);
     let _ = app.update(Message::Unpair(peers[1]));
     let _ = app.update(Message::ConfirmUnpair(true));
     assert!(!app.model.unpair_open);
-    assert!(app.model.paired(&peers[0]).is_some());
-    assert!(app.model.paired(&peers[1]).is_none());
+    assert!(app.model.desktop.paired(&peers[0]).is_some());
+    assert!(app.model.desktop.paired(&peers[1]).is_none());
     let config = legato_engine::config::load(dir.path()).unwrap();
     assert_eq!(config.neighbors.len(), 1);
     assert_eq!(config.neighbors[0].peer, peers[0].to_string());

@@ -29,7 +29,7 @@ impl Drop for Peer {
 pub(super) fn run<B: AudioBackend + 'static>(
     mut current: Selection,
     panel: Option<Arc<Panel>>,
-    status: broadcast::Sender<Status>,
+    status: tokio::sync::mpsc::UnboundedSender<Status>,
     rx: mpsc::Receiver<Arc<Session>>,
     stop: &AtomicBool,
 ) {
@@ -195,7 +195,10 @@ pub(super) fn run<B: AudioBackend + 'static>(
 }
 
 impl Selection {
-    fn router<B: AudioBackend>(&self, status: &broadcast::Sender<Status>) -> Option<Router<B>> {
+    fn router<B: AudioBackend>(
+        &self,
+        status: &tokio::sync::mpsc::UnboundedSender<Status>,
+    ) -> Option<Router<B>> {
         let mut router = Router::new(self.route.clone()?, status.clone());
         router.cancelled = self.cancelled.clone();
         Some(router)

@@ -3,8 +3,8 @@
 //!
 //! An [`Engine`] owns the network node for the life of the process. Sharing (capturing
 //! this machine's input for paired peers, or letting them drive this one) can be started
-//! and stopped independently, and follows settings changes live. Everything that happens
-//! is reported as [`Status`] events.
+//! and stopped independently, and follows settings changes live. Native apps watch
+//! [`desktop::State`] and handle one-shot [`desktop::Notification`]s separately.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,12 +14,13 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use legato_net::{AudioOffer, EndpointId, Net, NetConfig, PathKind};
 use legato_proto::{Os, Screens};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub mod arrange;
 pub mod audio;
 mod clipboard;
 pub mod config;
+pub mod desktop;
 pub mod diagnostics;
 pub mod extend;
 pub mod files;
@@ -60,11 +61,6 @@ pub enum Status {
         name: String,
         reason: String,
     },
-    /// A connected peer's displays (also on connect), e.g. for the arrangement editor.
-    PeerScreens {
-        id: EndpointId,
-        screens: Screens,
-    },
     /// This machine's keyboard and mouse are driving `id` (or nothing, `None`).
     Controlling(Option<EndpointId>),
     /// A peer is driving this machine (or nothing, `None`).
@@ -90,13 +86,6 @@ pub enum Status {
         sending: bool,
         reason: String,
     },
-    /// Virtual monitor mode: the Mac `id` added the display this machine asked for, at
-    /// `bounds` in its coordinates (sent again if it moves).
-    Extended {
-        generation: u64,
-        id: EndpointId,
-        bounds: legato_proto::Rect,
-    },
     /// The extra display from `id` went away; `reason` says why if it wasn't asked for.
     ExtendEnded {
         generation: u64,
@@ -105,6 +94,9 @@ pub enum Status {
     },
     /// A settings problem worth showing, e.g. a peer with no position.
     Problem(String),
+    /// The editor derives layout problems from current settings and displays.
+    LayoutProblem(String),
+    Notice(String),
     /// Sharing stopped because of an error.
     Error(String),
 }
@@ -126,13 +118,15 @@ pub struct Engine {
     config: watch::Sender<Config>,
     /// Serializes reading, editing, saving and publishing settings from every caller.
     config_update: Mutex<()>,
-    status: broadcast::Sender<Status>,
+    desktop: watch::Sender<desktop::State>,
+    pairing: Mutex<desktop::PairingTasks>,
+    status: mpsc::UnboundedSender<Status>,
+    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Status>>,
     sharing: Mutex<Option<Sharing>>,
     /// Held by a sharing task from before it starts sessions until its cleanup is done.
     /// Sharing started while an earlier run is still stopping waits for it, so that run's
     /// cleanup cannot stop the new run's sessions or commands.
     sharing_run: Arc<tokio::sync::Mutex<()>>,
-    known_screens: Mutex<HashMap<EndpointId, Screens>>,
     screens: watch::Receiver<Screens>,
     run_commands: Mutex<Option<tokio::sync::mpsc::UnboundedSender<run::RunCommand>>>,
     /// The latest picture of a Mac's extra display shown here, if any.
@@ -144,17 +138,25 @@ pub struct Engine {
 impl Engine {
     /// Loads this machine's identity and settings and starts the network node.
     pub async fn start(home: Option<PathBuf>, app_version: &str) -> Result<Arc<Self>> {
-        let dir = match home {
-            Some(dir) => dir,
+        let mut config = NetConfig::for_this_machine(app_version);
+        config.store_dir = home;
+        Self::open(config).await
+    }
+
+    async fn open(net_config: NetConfig) -> Result<Arc<Self>> {
+        let dir = match &net_config.store_dir {
+            Some(dir) => dir.clone(),
             None => legato_net::store::default_dir()?,
         };
         let lock = lock(&dir)?;
-        let mut net_config = NetConfig::for_this_machine(app_version);
-        net_config.store_dir = Some(dir.clone());
         let net = Net::start(net_config).await?;
         let config = config::load(&dir)?;
-        let known_screens = load_known_screens(&dir);
-        let (status, _) = broadcast::channel(256);
+        let mut desktop = desktop::State {
+            known: load_known_screens(&dir),
+            ..Default::default()
+        };
+        desktop.refresh(&net);
+        let (status, events) = mpsc::unbounded_channel();
         let audio_state = watch::Sender::default();
         let engine = Arc::new(Self {
             diagnostics: diagnostics::Diagnostics::default(),
@@ -168,7 +170,9 @@ impl Engine {
             status,
             sharing: Mutex::new(None),
             sharing_run: Arc::default(),
-            known_screens: Mutex::new(known_screens),
+            desktop: watch::Sender::new(desktop),
+            pairing: Mutex::default(),
+            events: tokio::sync::Mutex::new(events),
             screens: screens::watch(local_screens(), local_screens, Duration::from_secs(1)),
             run_commands: Mutex::new(None),
             viewer_frames: watch::Sender::new(None),
@@ -276,10 +280,17 @@ impl Engine {
     /// Edits the latest settings as one transaction. Failed saves leave the published
     /// settings untouched; concurrent edits cannot overwrite each other's fields.
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<()> {
+        self.try_update_config(|config| {
+            change(config);
+            Ok(())
+        })
+    }
+
+    fn try_update_config(&self, change: impl FnOnce(&mut Config) -> Result<()>) -> Result<()> {
         let _update = self.config_update.lock().unwrap();
         let current = self.config();
         let mut config = current.clone();
-        change(&mut config);
+        change(&mut config)?;
         if config != current {
             config::save(&self.dir, &config)?;
             self.config.send_replace(config);
@@ -307,26 +318,20 @@ impl Engine {
         })
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Status> {
-        self.status.subscribe()
-    }
-
-    /// The last displays seen from each paired peer, so they can be arranged while offline.
-    pub fn known_screens(&self) -> HashMap<EndpointId, Screens> {
-        self.known_screens.lock().unwrap().clone()
+    /// A process runs one CLI or desktop. Its ordered log carries no pointer,
+    /// media or metering traffic. The desktop reads current facts separately.
+    pub async fn next_status(&self) -> Status {
+        self.events
+            .lock()
+            .await
+            .recv()
+            .await
+            .expect("engine holds the sender")
     }
 
     /// Current physical displays, refreshed even while sharing is stopped.
     pub fn screen_updates(&self) -> watch::Receiver<Screens> {
         self.screens.clone()
-    }
-
-    pub fn is_sharing(&self) -> bool {
-        self.sharing
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|s| !s.task.is_finished())
     }
 
     /// Starts sharing with all paired peers. Does nothing if already sharing.
@@ -359,7 +364,7 @@ impl Engine {
         let run = self.sharing_run.clone();
         let task = tokio::spawn(async move {
             let _run = run.lock_owned().await;
-            let _ = engine.status.send(Status::Sharing(true));
+            engine.publish(Status::Sharing(true));
             if let Err(e) = engine.share(stop_rx, desktop, route).await {
                 tracing::error!("sharing stopped: {e:#}");
                 let _ = engine.status.send(Status::Error(format!("{e:#}")));
@@ -369,7 +374,7 @@ impl Engine {
             }
             engine.net.stop_sessions();
             engine.diagnostics.sessions_changed();
-            let _ = engine.status.send(Status::Sharing(false));
+            engine.publish(Status::Sharing(false));
         });
         *sharing = Some(Sharing { stop, task });
         Ok(())
@@ -432,16 +437,17 @@ impl Engine {
     }
 
     fn remember_screens(&self, id: EndpointId, screens: &Screens) -> bool {
-        let mut known = self.known_screens.lock().unwrap();
-        if known.get(&id) == Some(screens) {
-            return false;
-        }
-        known.insert(id, screens.clone());
-        true
+        self.desktop.send_if_modified(|s| {
+            if s.known.get(&id) == Some(screens) {
+                return false;
+            }
+            s.known.insert(id, screens.clone());
+            true
+        })
     }
 
     fn save_known_screens(&self) {
-        let known = self.known_screens();
+        let known = self.desktop.borrow().known.clone();
         let by_id: HashMap<String, &Screens> =
             known.iter().map(|(k, v)| (k.to_string(), v)).collect();
         if let Ok(json) = serde_json::to_vec_pretty(&by_id)
@@ -466,7 +472,7 @@ impl Ctx {
         ) {
             self.engine.diagnostics.sessions_changed();
         }
-        let _ = self.engine.status.send(status);
+        self.engine.publish(status);
     }
 }
 
@@ -600,7 +606,7 @@ pub fn describe(status: &Status, name_of: impl Fn(&EndpointId) -> String) -> Opt
         Status::PeerDisconnected { name, reason, .. } => {
             format!("Disconnected from \"{name}\": {reason}")
         }
-        Status::Problem(p) => p.clone(),
+        Status::Problem(p) | Status::LayoutProblem(p) | Status::Notice(p) => p.clone(),
         Status::Error(e) => format!("error: {e}"),
         Status::Controlling(Some(id)) => format!("Controlling \"{}\".", name_of(id)),
         Status::ControlledBy(Some(id)) => {
@@ -642,9 +648,7 @@ pub fn describe(status: &Status, name_of: impl Fn(&EndpointId) -> String) -> Opt
         }
         Status::Controlling(None)
         | Status::ControlledBy(None)
-        | Status::PeerScreens { .. }
         | Status::PeerPlacedUs { .. }
-        | Status::Extended { .. }
         | Status::ExtendEnded { .. } => {
             return None;
         }

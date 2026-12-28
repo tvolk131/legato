@@ -8,19 +8,15 @@
 
 use anyhow::{Context, Result, bail};
 use legato_engine::{
-    Engine, Status,
-    arrange::{self, Editor, EditorPeer},
-    audio,
+    Engine, audio,
     config::{Config, Key, KeyMapping, Remap, Target},
+    desktop::{Connection, Notification, Pairing, Setting},
     diagnostics::Dashboard,
     keys,
 };
-use legato_net::{EndpointId, Nearby, NearbyEvent, PairAttempt, PairOutcome};
-use legato_proto::{FilePurpose, Os, Point, Rect};
-use n0_future::StreamExt;
+use legato_net::EndpointId;
+use legato_proto::{Os, Point, Rect};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -103,27 +99,6 @@ pub struct Device {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    /// Reaching the other device.
-    Connecting,
-    /// Showing the code; waiting for this side to decide.
-    Confirm,
-    /// Accepted here; waiting for the other side.
-    Waiting,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Pairing {
-    pub id: String,
-    pub name: String,
-    /// Six digits, or empty while connecting.
-    pub code: String,
-    pub incoming: bool,
-    pub stage: Stage,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Notice {
     /// Increases with every notice, so the same text twice still shows.
@@ -184,10 +159,7 @@ enum Command {
     Unpair {
         id: EndpointId,
     },
-    Setting {
-        key: String,
-        value: Value,
-    },
+    Setting(Setting),
     /// Drop a peer's displays with their top-left here (desk units); it snaps into place.
     Place {
         id: EndpointId,
@@ -225,17 +197,6 @@ enum Command {
 
 #[derive(Default)]
 struct State {
-    connections: HashMap<EndpointId, Option<String>>,
-    peer_issues: HashMap<EndpointId, String>,
-    nearby: HashMap<EndpointId, Nearby>,
-    placed_us: HashMap<EndpointId, Point>,
-    active: Option<EndpointId>,
-    pairing: Option<Pairing>,
-    attempt: Option<PairAttempt>,
-    pairing_generation: u64,
-    pairing_task: Option<tokio::task::AbortHandle>,
-    /// Accepts pairing requests while the Add a device sheet is open.
-    listening: Option<tokio::task::JoinHandle<()>>,
     notices: Vec<Notice>,
     next_notice: u64,
     failures: Vec<String>,
@@ -243,15 +204,6 @@ struct State {
 }
 
 impl State {
-    fn cancel_pairing(&mut self) -> Option<PairAttempt> {
-        self.pairing_generation += 1;
-        if let Some(task) = self.pairing_task.take() {
-            task.abort();
-        }
-        self.pairing = None;
-        self.attempt.take()
-    }
-
     fn notify(&mut self, text: String) {
         tracing::info!("{text}");
         if self.notices.len() == MAX_NOTICES {
@@ -320,15 +272,6 @@ fn encoded(value: &impl Serialize) -> *mut c_char {
     CString::new(json).expect("JSON escapes NUL").into_raw()
 }
 
-fn name_of(engine: &Engine, id: &EndpointId) -> String {
-    engine
-        .net()
-        .store()
-        .peer(id)
-        .map(|p| p.name)
-        .unwrap_or_else(|| id.fmt_short().to_string())
-}
-
 fn init_logging() {
     static LOGGING: OnceLock<()> = OnceLock::new();
     LOGGING.get_or_init(|| {
@@ -373,144 +316,23 @@ fn format_path(path: Option<(legato_net::PathKind, std::time::Duration)>) -> Opt
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn on_status(engine: &Engine, state: &Shared, status: Status) -> bool {
-    if let Some(text) = legato_engine::describe(&status, |id| name_of(engine, id)) {
-        tracing::info!("{text}");
-    }
+fn on_notification(state: &Shared, event: Notification) {
     let mut s = lock(state);
-    match status {
-        Status::Sharing(on) => {
-            if !on {
-                s.connections.clear();
-                s.peer_issues.clear();
-                s.active = None;
+    match event {
+        Notification::Notice(text) => s.notify(text),
+        Notification::TransferFailed(text) => s.failed(text),
+        Notification::Received { message, reveal } => {
+            s.notify(message);
+            if !reveal.is_empty() {
+                let sequence = s.reveal.as_ref().map_or(1, |r| r.sequence + 1);
+                s.reveal = Some(Reveal {
+                    sequence,
+                    paths: reveal,
+                });
             }
         }
-        Status::PeerConnected { id, path, .. } => {
-            s.connections.insert(id, format_path(path));
-            s.peer_issues.remove(&id);
-        }
-        Status::PeerPathChanged { id, path } => {
-            if let Some(entry) = s.connections.get_mut(&id) {
-                *entry = format_path(path);
-            }
-        }
-        Status::PeerIssue { id, issue } => {
-            s.peer_issues
-                .insert(id, legato_engine::describe_peer_issue(&issue));
-        }
-        Status::PeerDisconnected { id, .. } => {
-            s.connections.remove(&id);
-            if s.active == Some(id) {
-                s.active = None;
-            }
-        }
-        Status::Controlling(id) | Status::ControlledBy(id) => s.active = id,
-        Status::PeerPlacedUs { id, offset } => match offset {
-            Some(offset) => {
-                s.placed_us.insert(id, offset);
-            }
-            None => {
-                s.placed_us.remove(&id);
-            }
-        },
-        Status::Problem(problem) => {
-            // Layout problems are recomputed with every snapshot; show anything else.
-            let layout = editor(engine, &s).problems;
-            if !layout.contains(&problem) {
-                s.notify(problem);
-            }
-        }
-        Status::Error(e) => s.notify(format!("Sharing stopped: {e}")),
-        Status::FilesSending { to, count } => {
-            let name = name_of(engine, &to);
-            s.notify(format!("Sending {count} item(s) to \"{name}\"…"));
-        }
-        Status::FilesSent { to, bytes } => {
-            let name = name_of(engine, &to);
-            let size = legato_engine::human_bytes(bytes);
-            s.notify(format!("Sent {size} to \"{name}\"."));
-        }
-        ref failed @ Status::FileTransferFailed { .. } => {
-            if let Some(text) = legato_engine::describe(failed, |id| name_of(engine, id)) {
-                s.failed(text);
-            }
-        }
-        Status::FilesReceived(received) => {
-            let name = name_of(engine, &received.from);
-            if received.purpose == FilePurpose::Clipboard {
-                s.notify(format!("Files copied on \"{name}\" are ready to paste."));
-            } else {
-                let count = received.paths.len();
-                s.notify(format!(
-                    "Received {count} item(s) from \"{name}\" in Downloads/Legato."
-                ));
-                if received.purpose == FilePurpose::Drop {
-                    let sequence = s.reveal.as_ref().map_or(1, |r| r.sequence + 1);
-                    s.reveal = Some(Reveal {
-                        sequence,
-                        paths: received.paths,
-                    });
-                }
-            }
-        }
-        // Screens arrive through `known_screens`, so arrangement still needs a refresh.
-        Status::PeerScreens { .. } => {}
-        // Viewer windows are Windows-only; no snapshot field depends on these.
-        Status::Extended { .. } | Status::ExtendEnded { .. } => return false,
+        Notification::ExtendEnded { .. } => return,
     }
-    true
-}
-
-/// Starts or stops accepting pairing requests from other devices.
-fn listen_for_pairing(state: &Shared, net: &legato_net::Net, open: bool) {
-    let mut s = lock(state);
-    if !open {
-        // Later requests are refused; one already shown carries on.
-        net.stop_listening_for_pairing();
-        if let Some(task) = s.listening.take() {
-            task.abort();
-        }
-        return;
-    }
-    if s.listening.as_ref().is_some_and(|t| !t.is_finished()) {
-        return;
-    }
-    let mut incoming = net.listen_for_pairing();
-    let st = state.clone();
-    s.listening = Some(runtime().spawn(async move {
-        while let Some(attempt) = incoming.recv().await {
-            install_attempt(&st, attempt, None);
-        }
-    }));
-}
-
-fn install_attempt(state: &Shared, attempt: PairAttempt, generation: Option<u64>) {
-    let mut s = lock(state);
-    let stale = match generation {
-        // Our own request: only if it wasn't cancelled meanwhile.
-        Some(g) => g != s.pairing_generation,
-        // Someone else's: only if nothing else is in progress.
-        None => s.pairing.is_some(),
-    };
-    if stale || s.attempt.is_some() {
-        drop(s);
-        runtime().spawn(async move {
-            let _ = attempt.decide(false).await;
-        });
-        return;
-    }
-    if generation.is_none() {
-        s.pairing_generation += 1;
-    }
-    s.pairing = Some(Pairing {
-        id: attempt.peer.id.to_string(),
-        name: attempt.peer.name.clone(),
-        code: format!("{:06}", attempt.code),
-        incoming: attempt.incoming,
-        stage: Stage::Confirm,
-    });
-    s.attempt = Some(attempt);
     drop(s);
     changed();
 }
@@ -544,31 +366,21 @@ fn start() -> bool {
     let state = Shared::default();
     let mut tasks = Vec::new();
 
-    let mut statuses = engine.subscribe();
     let (e, s) = (engine.clone(), state.clone());
     tasks.push(runtime().spawn(async move {
         loop {
-            match statuses.recv().await {
-                Ok(status) => {
-                    if on_status(&e, &s, status) {
-                        changed();
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("skipped {n} status updates");
-                    changed();
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
+            on_notification(&s, e.next_notification().await);
         }
     }));
 
+    let mut desktop = engine.desktop_updates();
     // Settings and this Mac's displays change outside of status updates.
     let mut config = engine.config_updates();
     let mut screens = engine.screen_updates();
     tasks.push(runtime().spawn(async move {
         loop {
             tokio::select! {
+                r = desktop.changed() => if r.is_err() { break },
                 r = config.changed() => if r.is_err() { break },
                 r = screens.changed() => if r.is_err() { break },
             }
@@ -576,42 +388,12 @@ fn start() -> bool {
         }
     }));
 
-    let (e, s) = (engine.clone(), state.clone());
-    tasks.push(runtime().spawn(async move {
-        match e.net().nearby().await {
-            Ok(mut events) => {
-                while let Some(event) = events.next().await {
-                    let mut state = lock(&s);
-                    let visible = state.listening.is_some();
-                    match event {
-                        NearbyEvent::Found(peer) => {
-                            state.nearby.insert(peer.id, peer);
-                        }
-                        NearbyEvent::Lost(id) => {
-                            state.nearby.remove(&id);
-                        }
-                    }
-                    drop(state);
-                    // Keep `state.nearby` warm, but only push JSON snapshots while the
-                    // Add a device sheet is open (re-opening triggers a snapshot via command).
-                    if visible {
-                        changed();
-                    }
-                }
-            }
-            Err(e) => {
-                lock(&s).notify(format!("Couldn't look for nearby devices: {e:#}"));
-                changed();
-            }
-        }
-    }));
-
-    // Like the Iced app: resume sharing with already paired devices.
-    if !engine.net().paired_peers().is_empty() {
-        let _entered = runtime().enter();
-        if let Err(e) = engine.start_sharing() {
-            lock(&state).notify(format!("{e:#}"));
-        }
+    let _entered = runtime().enter();
+    engine.discover(false);
+    if !engine.desktop().paired.is_empty()
+        && let Err(e) = engine.start_sharing()
+    {
+        lock(&state).notify(format!("{e:#}"));
     }
     *lock(&BRIDGE) = Some(Bridge {
         engine,
@@ -721,34 +503,6 @@ pub extern "C" fn legato_diagnostics_snapshot() -> *mut c_char {
 
 // ---- Snapshots ----
 
-fn editor(engine: &Engine, state: &State) -> Editor {
-    let peers = engine.net().paired_peers();
-    let known = engine.known_screens();
-    let config = engine.config();
-    editor_with(engine, state, &peers, &known, &config)
-}
-
-fn editor_with(
-    engine: &Engine,
-    state: &State,
-    paired: &[legato_net::PairedPeer],
-    known: &HashMap<EndpointId, legato_proto::Screens>,
-    config: &Config,
-) -> Editor {
-    let peers: Vec<_> = paired
-        .iter()
-        .filter_map(|p| {
-            Some(EditorPeer {
-                id: p.id,
-                name: &p.name,
-                screens: known.get(&p.id).filter(|s| !s.displays.is_empty())?,
-                placed_us_at: state.placed_us.get(&p.id).copied(),
-            })
-        })
-        .collect();
-    Editor::new(&engine.screen_updates().borrow(), &peers, config)
-}
-
 fn settings(config: &Config) -> Settings {
     let key_mappings = config
         .keys
@@ -777,23 +531,26 @@ fn settings(config: &Config) -> Settings {
 }
 
 fn snapshot(engine: &Engine, state: &State) -> Snapshot {
-    let paired = engine.net().paired_peers();
-    let known = engine.known_screens();
+    let desktop = engine.desktop();
     let config = engine.config();
-    let editor = editor_with(engine, state, &paired, &known, &config);
+    let editor = desktop.editor(&engine.screen_updates().borrow(), &config);
     let mut problems = editor.problems;
-    for p in &paired {
-        if known.get(&p.id).is_none_or(|s| s.displays.is_empty()) {
+    for p in &desktop.paired {
+        if desktop
+            .known
+            .get(&p.device.id)
+            .is_none_or(|s| s.displays.is_empty())
+        {
             problems.push(format!(
-                "Waiting to connect to \"{}\" once to learn its displays.",
-                p.name
+                r#"Waiting to connect to "{}" once to learn its displays."#,
+                p.device.name
             ));
         }
     }
-    let mut nearby: Vec<_> = state
+    let nearby = desktop
         .nearby
-        .values()
-        .filter(|n| !paired.iter().any(|p| p.id == n.id))
+        .iter()
+        .filter(|n| desktop.paired(&n.id).is_none())
         .map(|n| Device {
             id: n.id.to_string(),
             name: n.name.clone(),
@@ -804,7 +561,6 @@ fn snapshot(engine: &Engine, state: &State) -> Snapshot {
             active: false,
         })
         .collect();
-    nearby.sort_by(|a, b| a.name.cmp(&b.name));
     Snapshot {
         ready: true,
         error: None,
@@ -812,22 +568,29 @@ fn snapshot(engine: &Engine, state: &State) -> Snapshot {
         id: engine.net().id().to_string(),
         name: engine.net().config().name.clone(),
         state_dir: engine.dir().to_string_lossy().into_owned(),
-        sharing: engine.is_sharing(),
+        sharing: desktop.sharing,
         settings: settings(&config),
-        paired: paired
+        paired: desktop
+            .paired
             .iter()
             .map(|p| Device {
-                id: p.id.to_string(),
-                name: p.name.clone(),
-                os: Some(os_name(p.os)),
-                connected: state.connections.contains_key(&p.id),
-                path: state.connections.get(&p.id).cloned().flatten(),
-                issue: state.peer_issues.get(&p.id).cloned(),
-                active: state.active == Some(p.id),
+                id: p.device.id.to_string(),
+                name: p.device.name.clone(),
+                os: p.device.os.map(os_name),
+                connected: p.connected(),
+                path: match p.connection {
+                    Connection::Connected(path) => format_path(path),
+                    _ => None,
+                },
+                issue: match &p.connection {
+                    Connection::Issue(text) => Some(text.clone()),
+                    _ => None,
+                },
+                active: desktop.active == Some(p.device.id),
             })
             .collect(),
         nearby,
-        pairing: state.pairing.clone(),
+        pairing: desktop.pairing,
         notice: state.notices.last().cloned(),
         failures: state.failures.clone(),
         reveal: state.reveal.clone(),
@@ -879,34 +642,6 @@ pub extern "C" fn legato_snapshot() -> *mut c_char {
 
 // ---- Commands ----
 
-fn setting(config: &mut Config, key: &str, value: Value) -> Result<()> {
-    match key {
-        "clipboard" => config.clipboard.enabled = serde_json::from_value(value)?,
-        "remap" => {
-            let on: bool = serde_json::from_value(value)?;
-            config.keys.remap = if on { Remap::Auto } else { Remap::None };
-        }
-        "invert_wheel" => config.scrolling.invert_wheel = serde_json::from_value(value)?,
-        "push_distance" => {
-            let distance: f64 = serde_json::from_value(value)?;
-            if !distance.is_finite() || !(0.0..=200.0).contains(&distance) {
-                bail!("push distance must be between 0 and 200");
-            }
-            config.switching.push_distance = distance;
-        }
-        "controller" => {
-            config.control.controller = serde_json::from_value(value)?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            // Several changes within one second must still be newer.
-            config.control.updated_at = now.max(config.control.updated_at.saturating_add(1));
-        }
-        _ => bail!("unknown setting: {key}"),
-    }
-    Ok(())
-}
-
 fn command(command: Command, engine: Arc<Engine>, state: Shared) -> Result<Option<PathBuf>> {
     let _entered = runtime().enter();
     match command {
@@ -914,137 +649,17 @@ fn command(command: Command, engine: Arc<Engine>, state: Shared) -> Result<Optio
         Command::SaveDiagnostics => return engine.save_diagnostics().map(Some),
         Command::Sharing { enabled: true } => engine.start_sharing()?,
         Command::Sharing { enabled: false } => runtime().block_on(engine.stop_sharing()),
-        Command::Pair { id } => {
-            let generation = {
-                let mut s = lock(&state);
-                if s.pairing.is_some() {
-                    bail!("pairing already in progress");
-                }
-                s.pairing_generation += 1;
-                let name = s
-                    .nearby
-                    .get(&id)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| id.fmt_short().to_string());
-                s.pairing = Some(Pairing {
-                    id: id.to_string(),
-                    name,
-                    code: String::new(),
-                    incoming: false,
-                    stage: Stage::Connecting,
-                });
-                s.pairing_generation
-            };
-            let s = state.clone();
-            let task = runtime().spawn(async move {
-                match engine.net().pair(id).await {
-                    Ok(a) => install_attempt(&s, a, Some(generation)),
-                    Err(e) => {
-                        let mut state = lock(&s);
-                        if state.pairing_generation == generation {
-                            state.pairing = None;
-                            state.notify(format!("Pairing failed: {e:#}"));
-                        }
-                        drop(state);
-                        changed();
-                    }
-                }
-            });
-            lock(&state).pairing_task = Some(task.abort_handle());
-        }
-        Command::ConfirmPair { accept } => {
-            let (attempt, generation) = {
-                let mut s = lock(&state);
-                if !accept {
-                    if let Some(attempt) = s.cancel_pairing() {
-                        runtime().spawn(async move {
-                            let _ = attempt.decide(false).await;
-                        });
-                    }
-                    return Ok(None);
-                }
-                let attempt = s.attempt.take().context("no pairing attempt")?;
-                if let Some(p) = s.pairing.as_mut() {
-                    p.stage = Stage::Waiting;
-                }
-                (attempt, s.pairing_generation)
-            };
-            let s = state.clone();
-            let task = runtime().spawn(async move {
-                let result = attempt.decide(true).await;
-                let mut state = lock(&s);
-                if state.pairing_generation != generation {
-                    return;
-                }
-                state.pairing = None;
-                state.pairing_task = None;
-                match result {
-                    Ok(PairOutcome::Paired(p)) => {
-                        state.peer_issues.remove(&p.id);
-                        state.notify(format!(
-                            "Paired with \"{}\". Arrange its displays to start sharing.",
-                            p.name
-                        ));
-                        // Pairing registers the peer with running sessions; this only
-                        // starts sharing if it was off.
-                        if let Err(e) = engine.start_sharing() {
-                            state.notify(format!("{e:#}"));
-                        }
-                    }
-                    Ok(PairOutcome::DeclinedThere) => {
-                        state.notify("The other device declined pairing.".into());
-                    }
-                    Ok(PairOutcome::DeclinedHere) => {}
-                    Err(e) => state.notify(format!("Pairing failed: {e:#}")),
-                }
-                drop(state);
-                changed();
-            });
-            lock(&state).pairing_task = Some(task.abort_handle());
-        }
-        Command::Unpair { id } => {
-            // Net saves the removal before changing its allow-list or sessions, so a
-            // failed save leaves the device paired and connected.
-            engine.net().unpair(&id)?;
-            {
-                let mut s = lock(&state);
-                s.connections.remove(&id);
-                s.peer_issues.remove(&id);
-                if s.active == Some(id) {
-                    s.active = None;
-                }
-            }
-            engine
-                .update_config(|c| {
-                    c.forget_neighbor(&id.to_string());
-                })
-                .context("Device forgotten, but its saved display position couldn't be removed")?;
-        }
-        Command::Setting { key, value } => {
-            // Validate first, then apply only this field to the latest saved settings,
-            // so policy updates from peers aren't overwritten.
-            setting(&mut engine.config(), &key, value.clone())?;
-            let mut error = None;
-            engine.update_config(|c| error = setting(c, &key, value).err())?;
-            if let Some(e) = error {
-                return Err(e);
-            }
-        }
-        Command::Place { id, x, y } => {
-            if !x.is_finite() || !y.is_finite() {
-                bail!("invalid position");
-            }
-            let snapped = editor(&engine, &lock(&state))
-                .snap(id, Point::new(x, y))
-                .context("this device's displays aren't known yet")?;
-            engine.update_config(|c| arrange::place(c, id, snapped))?;
-        }
+        Command::Pair { id } => engine.pair(id)?,
+        Command::ConfirmPair { accept } => engine.confirm_pair(accept)?,
+        Command::Unpair { id } => engine.forget(id)?,
+        Command::Setting(setting) => engine.edit(setting)?,
+        Command::Place { id, x, y } => engine.place(id, Point::new(x, y))?,
         Command::SendFiles { id, paths } => {
             if paths.is_empty() {
                 bail!("select files or folders first");
             }
             if let Err(e) = engine.send_files(id, paths) {
-                let name = name_of(&engine, &id);
+                let name = engine.desktop().name_of(&id);
                 lock(&state).failed(format!("Couldn't send files to \"{name}\": {e:#}"));
             }
         }
@@ -1055,14 +670,14 @@ fn command(command: Command, engine: Arc<Engine>, state: Shared) -> Result<Optio
             }
         }
         Command::DismissNotice => lock(&state).notices.clear(),
-        Command::AddingDevice { open } => listen_for_pairing(&state, engine.net(), open),
+        Command::AddingDevice { open } => engine.listen_for_pairing(open),
         Command::AddKeyMapping { target, from, to } => {
             let mapping = parse_key_mapping(target, &from, &to)?;
-            engine.update_config(|c| add_key_mapping(c, mapping))?;
+            engine.update_config(|c| c.add_key_mapping(mapping))?;
         }
         Command::RemoveKeyMapping { target, from, to } => {
             let mapping = parse_key_mapping(target, &from, &to)?;
-            engine.update_config(|c| remove_key_mapping(c, mapping))?;
+            engine.update_config(|c| c.remove_key_mapping(mapping))?;
         }
     }
     Ok(None)
@@ -1076,19 +691,6 @@ fn parse_key_mapping(target: Target, from: &str, to: &str) -> Result<KeyMapping>
         from: Key(from),
         to: Key(to),
     })
-}
-
-fn add_key_mapping(config: &mut Config, mapping: KeyMapping) {
-    // A key maps to one key on each kind of machine: replace an older one.
-    config
-        .keys
-        .mappings
-        .retain(|m| (m.target, m.from) != (mapping.target, mapping.from));
-    config.keys.mappings.push(mapping);
-}
-
-fn remove_key_mapping(config: &mut Config, mapping: KeyMapping) {
-    config.keys.mappings.retain(|m| *m != mapping);
 }
 
 fn key_option(usage: u16, os: Os) -> Option<KeyOption> {
@@ -1192,17 +794,9 @@ pub extern "C" fn legato_shutdown() {
         };
         bridge.audio = None;
         bridge.diagnostics = None;
-        {
-            let mut s = lock(&bridge.state);
-            if let Some(task) = s.pairing_task.take() {
-                task.abort();
-            }
-            if let Some(task) = s.listening.take() {
-                task.abort();
-            }
-            s.attempt = None;
-        }
         runtime().block_on(async {
+            bridge.engine.listen_for_pairing(false);
+            let _ = bridge.engine.confirm_pair(false);
             bridge.engine.stop_sharing().await;
             bridge.engine.net().clone().shutdown().await;
         });

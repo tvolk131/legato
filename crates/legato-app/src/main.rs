@@ -3,17 +3,15 @@
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use iced::futures::{SinkExt, Stream};
 use iced::{Size, Subscription, Task, window};
 use iced_m3::{Element, Theme};
+use legato_engine::Engine;
 use legato_engine::audio::Command;
-use legato_engine::config::Remap;
-use legato_engine::{Engine, Status};
-use legato_net::{EndpointId, NearbyEvent, PairAttempt, PairOutcome};
-use tokio::sync::broadcast::error::RecvError;
+use legato_engine::desktop::{Notification, Setting};
+use legato_net::EndpointId;
 
 mod audio;
 mod editor;
@@ -26,7 +24,7 @@ mod tray;
 mod view;
 mod viewer;
 
-use model::{Device, Model, Page, Paired, Pairing, PairingStage, Report};
+use model::{Device, Model, Page, Report};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -71,10 +69,6 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| format!("{e:#}"))
 }
 
-/// A pairing attempt handed between the engine and the UI.
-#[derive(Debug, Clone)]
-pub struct Attempt(Arc<Mutex<Option<PairAttempt>>>);
-
 #[derive(Debug, Clone)]
 pub enum Message {
     Init,
@@ -90,7 +84,8 @@ pub enum Message {
     ToggleRail,
     ToggleSharing(bool),
     Sharing(Result<(), String>),
-    Status(Status),
+    DesktopChanged,
+    Notification(Notification),
     ConfigChanged,
     ScreensChanged,
     AudioPicker(bool),
@@ -102,14 +97,10 @@ pub enum Message {
     DiagnosticsChanged,
     SaveDiagnostics,
     DiagnosticsSaved(Result<std::path::PathBuf, String>),
-    Nearby(NearbyEvent),
     /// Open or close the "Add a device" dialog.
     AddDevice(bool),
     Pair(EndpointId),
-    PairStarted(Result<Attempt, String>),
-    IncomingPair(Attempt),
     ConfirmPair(bool),
-    PairFinished(Result<PairOutcome, String>),
     Unpair(EndpointId),
     ConfirmUnpair(bool),
     DropPeer(EndpointId, legato_proto::Point),
@@ -202,7 +193,6 @@ struct App {
     window: Option<window::Id>,
     minimized: bool,
     tray: Option<tray::Tray>,
-    attempt: Option<Attempt>,
     next_notice: u64,
     /// Files dropped on the window, gathered into one send.
     dropped: Vec<std::path::PathBuf>,
@@ -235,12 +225,10 @@ impl App {
             },
             version: VERSION.into(),
             state_dir: engine.dir().display().to_string(),
-            sharing: false,
+            desktop: engine.desktop(),
             audio: audio::Panel::new(engine.audio_updates().borrow().clone()),
             diagnostics: engine.diagnostics_updates().borrow().clone(),
             report: Report::Idle,
-            paired: Vec::new(),
-            nearby: Vec::new(),
             pairing: None,
             pairing_open: false,
             add_device_open: false,
@@ -249,10 +237,6 @@ impl App {
             config: engine.config(),
             push_distance: None,
             local: engine.screen_updates().borrow().clone(),
-            known: engine.known_screens(),
-            placed_us: HashMap::new(),
-            active: None,
-            problems: Vec::new(),
             transfer_failures: Vec::new(),
             notice: None,
             autostart: platform::autostart_enabled(),
@@ -262,20 +246,17 @@ impl App {
             key_mapping: None,
             key_mapping_open: false,
         };
-        let mut app = Self {
+        Self {
             engine,
             model,
             window: None,
             minimized: false,
             tray: None,
-            attempt: None,
             next_notice: 0,
             dropped: Vec::new(),
             viewer: None,
             dark: false,
-        };
-        app.refresh_paired();
-        app
+        }
     }
 
     fn boot(engine: Arc<Engine>) -> (Self, Task<Message>) {
@@ -287,36 +268,6 @@ impl App {
         };
         let theme = iced::system::theme().map(Message::SystemTheme);
         (app, Task::batch([theme, Task::done(Message::Init), open]))
-    }
-
-    fn refresh_paired(&mut self) {
-        let connections: HashMap<_, _> = self
-            .model
-            .paired
-            .iter()
-            .filter_map(|p| p.connection.map(|c| (p.device.id, c)))
-            .collect();
-        let issues: HashMap<_, _> = self
-            .model
-            .paired
-            .iter()
-            .filter_map(|p| p.issue.as_ref().map(|i| (p.device.id, i.clone())))
-            .collect();
-        self.model.paired = self
-            .engine
-            .net()
-            .paired_peers()
-            .into_iter()
-            .map(|p| Paired {
-                connection: connections.get(&p.id).copied(),
-                issue: issues.get(&p.id).cloned(),
-                device: Device {
-                    id: p.id,
-                    name: p.name,
-                    os: Some(p.os),
-                },
-            })
-            .collect();
     }
 
     fn notify(&mut self, text: impl Into<String>) {
@@ -351,18 +302,20 @@ impl App {
             }
             Message::ConfigChanged => self.model.config = self.engine.config(),
             Message::Init => {
-                match tray::Tray::new(self.model.sharing, &self.model.audio.state) {
+                let _entered = runtime().enter();
+                self.engine.discover(true);
+                match tray::Tray::new(self.model.desktop.sharing, &self.model.audio.state) {
                     Ok(tray) => self.tray = Some(tray),
                     Err(e) => tracing::warn!("no tray icon: {e:#}"),
                 }
-                let startup = if self.model.paired.is_empty() {
+                let startup = if self.model.desktop.paired.is_empty() {
                     Task::none()
                 } else {
                     self.start_sharing()
                 };
                 // The sharing worker enumerates speakers at startup. Populate
                 // the tray directly when there's no sharing run yet.
-                if self.tray.is_some() && self.model.paired.is_empty() {
+                if self.tray.is_some() && self.model.desktop.paired.is_empty() {
                     return Task::batch([startup, self.audio_command(Command::Refresh)]);
                 }
                 return startup;
@@ -390,7 +343,7 @@ impl App {
                     self.minimized = false;
                     self.model.audio.drag = None;
                     self.model.audio.picker_open = false;
-                    // Stop accepting pairing requests along with the window.
+                    self.engine.listen_for_pairing(false);
                     self.model.add_device_open = false;
                     // And listening for a key to map.
                     self.model.key_mapping_open = false;
@@ -419,7 +372,7 @@ impl App {
                 }
                 tray::Event::Audio(command) => return self.audio_command(command),
                 tray::Event::ToggleSharing => {
-                    return self.update(Message::ToggleSharing(!self.model.sharing));
+                    return self.update(Message::ToggleSharing(!self.model.desktop.sharing));
                 }
                 tray::Event::Quit => return self.update(Message::Quit),
             },
@@ -427,6 +380,8 @@ impl App {
                 let engine = self.engine.clone();
                 return Task::perform(
                     on_runtime(move || async move {
+                        engine.listen_for_pairing(false);
+                        let _ = engine.confirm_pair(false);
                         engine.stop_sharing().await;
                         engine.net().clone().shutdown().await;
                     }),
@@ -485,119 +440,49 @@ impl App {
             }
             Message::Sharing(Err(e)) => self.notify(format!("Couldn't start sharing: {e}")),
             Message::Sharing(Ok(())) => {}
-            Message::Status(status) => return self.status(status),
-            Message::Nearby(event) => match event {
-                NearbyEvent::Found(d) => {
-                    self.model.nearby.retain(|n| n.id != d.id);
-                    self.model.nearby.push(Device {
-                        id: d.id,
-                        name: d.name,
-                        os: d.os,
-                    });
-                    self.model.nearby.sort_by(|a, b| a.name.cmp(&b.name));
+            Message::Notification(event) => return self.notification(event),
+            Message::DesktopChanged => {
+                let next = self.engine.desktop();
+                if next.sharing != self.model.desktop.sharing
+                    && let Some(tray) = &self.tray
+                {
+                    tray.set_sharing(next.sharing);
                 }
-                NearbyEvent::Lost(id) => self.model.nearby.retain(|n| n.id != id),
-            },
-            Message::AddDevice(open) => self.model.add_device_open = open,
+                let opening = next.pairing.is_some() && !self.model.pairing_open;
+                self.model.pairing_open = next.pairing.is_some();
+                if let Some(pairing) = &next.pairing {
+                    self.model.pairing = Some(pairing.clone());
+                }
+                self.model.desktop = next;
+                if opening {
+                    self.engine.listen_for_pairing(false);
+                    self.model.add_device_open = false;
+                    if self.window.is_none() {
+                        return self.update(Message::OpenWindow);
+                    }
+                }
+            }
+            Message::AddDevice(open) => {
+                let _entered = runtime().enter();
+                self.engine.listen_for_pairing(open);
+                self.model.add_device_open = open;
+            }
             Message::Pair(id) => {
-                // On to checking the code, in its own dialog.
-                self.model.add_device_open = false;
-                let name = self.model.name_of(&id);
-                self.model.pairing = Some(Pairing {
-                    name,
-                    code: None,
-                    incoming: false,
-                    stage: PairingStage::Connecting,
-                });
-                self.model.pairing_open = true;
-                let engine = self.engine.clone();
-                return Task::perform(
-                    on_runtime(move || async move {
-                        engine
-                            .net()
-                            .pair(id)
-                            .await
-                            .map(|a| Attempt(Arc::new(Mutex::new(Some(a)))))
-                            .map_err(|e| format!("{e:#}"))
-                    }),
-                    Message::PairStarted,
-                );
-            }
-            Message::PairStarted(Ok(attempt)) | Message::IncomingPair(attempt) => {
-                if self.attempt.is_some() {
-                    // Busy with another pairing: refuse this one.
-                    return decide(attempt, false).discard();
+                let _entered = runtime().enter();
+                if let Err(e) = self.engine.pair(id) {
+                    self.notify(format!("Couldn't pair: {e:#}"));
                 }
-                let guard = attempt.0.lock().unwrap();
-                let Some(a) = guard.as_ref() else {
-                    return Task::none();
-                };
-                self.model.pairing = Some(Pairing {
-                    name: a.peer.name.clone(),
-                    code: Some(a.code),
-                    incoming: a.incoming,
-                    stage: PairingStage::Confirm,
-                });
-                drop(guard);
-                self.model.add_device_open = false;
-                self.model.pairing_open = true;
-                self.attempt = Some(attempt);
-                if self.window.is_none() {
-                    return self.update(Message::OpenWindow);
-                }
-            }
-            Message::PairStarted(Err(e)) => {
-                self.model.pairing_open = false;
-                self.notify(format!("Couldn't pair: {e}"));
+                return self.update(Message::DesktopChanged);
             }
             Message::ConfirmPair(accept) => {
-                let Some(attempt) = self.attempt.take() else {
-                    self.model.pairing_open = false;
-                    return Task::none();
-                };
-                if accept {
-                    if let Some(p) = &mut self.model.pairing {
-                        p.stage = PairingStage::Waiting;
-                    }
-                } else {
-                    self.model.pairing_open = false;
+                let _entered = runtime().enter();
+                if let Err(e) = self.engine.confirm_pair(accept) {
+                    self.notify(format!("{e:#}"));
                 }
-                return decide(attempt, accept);
-            }
-            Message::PairFinished(result) => {
-                self.model.pairing_open = false;
-                let name = self
-                    .model
-                    .pairing
-                    .as_ref()
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
-                match result {
-                    Ok(PairOutcome::Paired(peer)) => {
-                        self.refresh_paired();
-                        if let Some(p) = self
-                            .model
-                            .paired
-                            .iter_mut()
-                            .find(|p| p.device.id == peer.id)
-                        {
-                            p.issue = None;
-                        }
-                        self.notify(format!(
-                            "Paired with \"{}\". Arrange it on the Arrangement page.",
-                            peer.name
-                        ));
-                        if !self.model.sharing {
-                            return self.start_sharing();
-                        }
-                    }
-                    Ok(PairOutcome::DeclinedThere) => self.notify(format!("\"{name}\" declined.")),
-                    Ok(PairOutcome::DeclinedHere) => {}
-                    Err(e) => self.notify(format!("Pairing failed: {e}")),
-                }
+                return self.update(Message::DesktopChanged);
             }
             Message::Unpair(id) => {
-                self.model.unpair = self.model.paired(&id).map(|p| p.device.clone());
+                self.model.unpair = self.model.desktop.paired(&id).map(|p| p.device.clone());
                 self.model.unpair_open = self.model.unpair.is_some();
             }
             Message::ConfirmUnpair(accept) => {
@@ -609,25 +494,23 @@ impl App {
                     return Task::none();
                 };
                 let id = device.id;
-                if let Err(e) = self.engine.net().unpair(&id) {
-                    self.notify(format!("Couldn't unpair: {e:#}"));
-                    return Task::none();
+                if let Err(e) = self.engine.forget(id) {
+                    self.notify(format!("{e:#}"));
                 }
-                self.save_config(|c| {
-                    c.forget_neighbor(&id.to_string());
-                });
-                self.refresh_paired();
+                self.model.config = self.engine.config();
+                return self.update(Message::DesktopChanged);
             }
-            Message::DropPeer(id, top_left) => self.drop_peer(id, top_left),
+            Message::DropPeer(id, top_left) => {
+                let result = self.engine.place(id, top_left);
+                self.saved(result);
+            }
             Message::PushDistance(v) => self.model.push_distance = Some(v.into()),
             Message::SaveSettings => {
                 if let Some(distance) = self.model.push_distance.take() {
-                    self.save_config(|c| c.switching.push_distance = distance);
+                    self.edit(Setting::PushDistance(distance));
                 }
             }
-            Message::Remap(on) => {
-                self.save_config(|c| c.keys.remap = if on { Remap::Auto } else { Remap::None });
-            }
+            Message::Remap(on) => self.edit(Setting::Remap(on)),
             Message::AddKeyMapping => {
                 self.model.key_mapping = Some(model::KeyMappingDraft::new(self.model.this.os));
                 self.model.key_mapping_open = true;
@@ -657,41 +540,22 @@ impl App {
                 let Some(mapping) = mapping.filter(|_| add) else {
                     return Task::none();
                 };
-                if !self.save_config(|c| {
-                    // A key maps to one key on each kind of machine: replace an older one.
-                    c.keys
-                        .mappings
-                        .retain(|m| (m.target, m.from) != (mapping.target, mapping.from));
-                    c.keys.mappings.push(mapping);
-                }) {
+                if !self.save_config(|c| c.add_key_mapping(mapping)) {
                     self.model.key_mapping_open = true;
                 }
             }
             Message::RemoveKeyMapping(mapping) => {
-                self.save_config(|c| c.keys.mappings.retain(|m| *m != mapping));
+                self.save_config(|c| c.remove_key_mapping(mapping));
             }
-            Message::InvertWheel(on) => {
-                self.save_config(|c| c.scrolling.invert_wheel = on);
-            }
+            Message::InvertWheel(on) => self.edit(Setting::InvertWheel(on)),
             Message::Autostart(on) => match platform::set_autostart(on) {
                 Ok(()) => self.model.autostart = Some(on),
                 Err(e) => self.notify(format!("Couldn't change login item: {e:#}")),
             },
-            Message::ControlMode(controller) => {
-                self.save_config(|c| {
-                    c.control.controller = controller;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    // Several changes within one second must still be newer.
-                    c.control.updated_at = now.max(c.control.updated_at.saturating_add(1));
-                });
-            }
-            Message::Clipboard(on) => {
-                self.save_config(|c| c.clipboard.enabled = on);
-            }
+            Message::ControlMode(controller) => self.edit(Setting::Controller(controller)),
+            Message::Clipboard(on) => self.edit(Setting::Clipboard(on)),
             Message::SendFiles(id) => {
-                let name = self.model.name_of(&id);
+                let name = self.model.desktop.name_of(&id);
                 return Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()
@@ -712,7 +576,7 @@ impl App {
                 {
                     self.transfer_failed(format!(
                         "Couldn't send files to \"{}\": {e:#}",
-                        self.model.name_of(&id)
+                        self.model.desktop.name_of(&id)
                     ));
                 }
             }
@@ -730,19 +594,16 @@ impl App {
                 let paths = std::mem::take(&mut self.dropped);
                 let target = self
                     .model
+                    .desktop
                     .active
-                    .filter(|id| {
-                        self.model
-                            .paired(id)
-                            .is_some_and(|p| p.connection.is_some())
-                    })
+                    .filter(|id| self.model.desktop.paired(id).is_some_and(|p| p.connected()))
                     .or_else(|| self.model.connected().next().map(|p| p.device.id));
                 match target {
                     Some(id) => {
                         if let Err(e) = self.engine.send_files(id, paths) {
                             self.transfer_failed(format!(
                                 "Couldn't send files to \"{}\": {e:#}",
-                                self.model.name_of(&id)
+                                self.model.desktop.name_of(&id)
                             ));
                         }
                     }
@@ -990,7 +851,15 @@ impl App {
     }
 
     fn save_config(&mut self, change: impl FnOnce(&mut legato_engine::Config)) -> bool {
-        let saved = match self.engine.update_config(change) {
+        self.saved(self.engine.update_config(change))
+    }
+
+    fn edit(&mut self, setting: Setting) {
+        self.saved(self.engine.edit(setting));
+    }
+
+    fn saved(&mut self, result: anyhow::Result<()>) -> bool {
+        let saved = match result {
             Ok(()) => true,
             Err(e) => {
                 self.notify(format!("Couldn't save settings: {e:#}"));
@@ -1001,80 +870,17 @@ impl App {
         saved
     }
 
-    fn drop_peer(&mut self, id: EndpointId, top_left: legato_proto::Point) {
-        let editor = view::editor(&self.model);
-        let Some(peer) = editor.peers.iter().find(|p| p.id == id) else {
-            return;
-        };
-        let Some(b) = peer.bounds() else { return };
-        let dropped = legato_proto::Rect::new(top_left.x, top_left.y, b.width, b.height);
-        let Some(snapped) = legato_engine::arrange::snap::snap(&editor.local, dropped) else {
-            return;
-        };
-        if self.save_config(|c| legato_engine::arrange::place(c, id, snapped)) {
-            self.model.problems.clear();
-        }
-    }
-
-    fn status(&mut self, status: Status) -> Task<Message> {
-        // The Windows app has no console: the log file is where connection trouble shows.
-        if let Some(text) = legato_engine::describe(&status, |id| self.model.name_of(id)) {
-            tracing::info!("{text}");
-        }
-        match status {
-            Status::Sharing(on) => {
-                self.model.sharing = on;
-                if !on {
-                    for p in &mut self.model.paired {
-                        p.connection = None;
-                        p.issue = None;
-                    }
-                    self.model.active = None;
-                }
-                if let Some(tray) = &self.tray {
-                    tray.set_sharing(on);
+    fn notification(&mut self, event: Notification) -> Task<Message> {
+        match event {
+            Notification::Notice(text) => self.notify(text),
+            Notification::TransferFailed(text) => self.transfer_failed(text),
+            Notification::Received { message, reveal } => {
+                self.notify(message);
+                if !reveal.is_empty() {
+                    platform::reveal(&reveal);
                 }
             }
-            Status::PeerConnected { id, path, .. } => {
-                if let Some(p) = self.model.paired.iter_mut().find(|p| p.device.id == id) {
-                    p.connection = Some(path);
-                    p.issue = None;
-                } else {
-                    self.refresh_paired();
-                }
-            }
-            Status::PeerPathChanged { id, path } => {
-                if let Some(p) = self.model.paired.iter_mut().find(|p| p.device.id == id)
-                    && p.connection.is_some()
-                {
-                    p.connection = Some(path);
-                }
-            }
-            Status::PeerIssue { id, issue } => {
-                if let Some(p) = self.model.paired.iter_mut().find(|p| p.device.id == id) {
-                    p.issue = Some(legato_engine::describe_peer_issue(&issue));
-                }
-            }
-            Status::PeerDisconnected { id, .. } => {
-                if let Some(p) = self.model.paired.iter_mut().find(|p| p.device.id == id) {
-                    p.connection = None;
-                }
-                if self.model.active == Some(id) {
-                    self.model.active = None;
-                }
-            }
-            Status::PeerScreens { id, screens } => {
-                self.model.known.insert(id, screens);
-            }
-            Status::Controlling(id) | Status::ControlledBy(id) => self.model.active = id,
-            Status::Problem(p) => {
-                if !self.model.problems.contains(&p) {
-                    self.model.problems.push(p);
-                }
-            }
-            Status::Error(e) => self.notify(format!("Sharing stopped: {e}")),
-            Status::Extended { .. } => {}
-            Status::ExtendEnded {
+            Notification::ExtendEnded {
                 id,
                 generation,
                 reason,
@@ -1084,52 +890,11 @@ impl App {
                     .take_if(|v| v.peer == id && v.generation == generation)
                 {
                     self.model.viewing = None;
-                    let name = self.model.name_of(&id);
+                    let name = self.model.desktop.name_of(&id);
                     if !reason.is_empty() {
                         self.notify(format!("\"{name}\" stopped its display: {reason}"));
                     }
                     return window::close(viewer.window);
-                }
-            }
-            Status::PeerPlacedUs { id, offset } => match offset {
-                Some(o) => {
-                    self.model.placed_us.insert(id, o);
-                }
-                None => {
-                    self.model.placed_us.remove(&id);
-                }
-            },
-            Status::FilesSending { to, count } => {
-                let name = self.model.name_of(&to);
-                self.notify(format!("Sending {count} item(s) to \"{name}\"…"));
-            }
-            failed @ Status::FileTransferFailed { .. } => {
-                self.transfer_failed(
-                    legato_engine::describe(&failed, |id| self.model.name_of(id)).unwrap(),
-                );
-            }
-            Status::FilesSent { to, bytes } => {
-                let name = self.model.name_of(&to);
-                self.notify(format!(
-                    "Sent {} to \"{name}\".",
-                    legato_engine::human_bytes(bytes)
-                ));
-            }
-            Status::FilesReceived(received) => {
-                let name = self.model.name_of(&received.from);
-                match received.purpose {
-                    legato_proto::FilePurpose::Clipboard => {
-                        self.notify(format!("Files copied on \"{name}\" are ready to paste."));
-                    }
-                    _ => {
-                        self.notify(format!(
-                            "Received {} item(s) from \"{name}\" in Downloads/Legato.",
-                            received.paths.len()
-                        ));
-                        if received.purpose == legato_proto::FilePurpose::Drop {
-                            platform::reveal(&received.paths);
-                        }
-                    }
                 }
             }
         }
@@ -1145,7 +910,7 @@ impl App {
                     .as_ref()
                     .map(view::stats_text);
                 view::viewer(
-                    &self.model.name_of(&viewer.peer),
+                    &self.model.desktop.name_of(&viewer.peer),
                     viewer.showing.then(|| viewer::Picture {
                         frames: viewer.pictures.clone(),
                         cursor: *viewer.cursor.borrow(),
@@ -1160,7 +925,7 @@ impl App {
     fn title(&self, window: window::Id) -> String {
         match &self.viewer {
             Some(viewer) if viewer.window == window => {
-                format!("{} · Legato", self.model.name_of(&viewer.peer))
+                format!("{} · Legato", self.model.desktop.name_of(&viewer.peer))
             }
             _ => "Legato".into(),
         }
@@ -1171,10 +936,10 @@ impl App {
         let visible = self.window.is_some() && !self.minimized;
         let audio_visible = visible && self.model.page == Page::Audio;
         Subscription::batch([
-            Subscription::run_with(engine.clone(), status_stream),
+            Subscription::run_with(engine.clone(), notification_stream),
             Subscription::run_with(engine.clone(), config_stream),
             Subscription::run_with(engine.clone(), screens_stream),
-            Subscription::run_with(engine.clone(), nearby_stream),
+            Subscription::run_with(engine.clone(), desktop_stream),
             if audio_visible || self.tray.is_some() {
                 Subscription::run_with((engine.clone(), audio_visible), audio::stream)
             } else {
@@ -1182,12 +947,6 @@ impl App {
             },
             if visible && self.model.page == Page::Diagnostics {
                 Subscription::run_with(engine.clone(), diagnostics_stream)
-            } else {
-                Subscription::none()
-            },
-            // Pairing requests are accepted only while Add a device is open.
-            if self.model.add_device_open {
-                Subscription::run_with(engine.clone(), pairing_stream)
             } else {
                 Subscription::none()
             },
@@ -1286,19 +1045,6 @@ impl App {
     }
 }
 
-fn decide(attempt: Attempt, accept: bool) -> Task<Message> {
-    let taken = attempt.0.lock().unwrap().take();
-    let Some(attempt) = taken else {
-        return Task::none();
-    };
-    Task::perform(
-        on_runtime(
-            move || async move { attempt.decide(accept).await.map_err(|e| format!("{e:#}")) },
-        ),
-        Message::PairFinished,
-    )
-}
-
 /// Notifications carry no snapshot: the UI always reads the latest config, even if
 /// an earlier notification was queued before its own settings edit.
 fn config_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
@@ -1331,21 +1077,18 @@ fn watch_stream<T: Send + Sync + 'static>(
     })
 }
 
-fn status_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
+fn desktop_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
+    watch_stream(engine.0.desktop_updates(), |_| Message::DesktopChanged)
+}
+
+fn notification_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
     let engine = engine.0.clone();
-    iced::stream::channel(64, async move |mut out| {
-        let mut rx = engine.subscribe();
-        loop {
-            match rx.recv().await {
-                Ok(status) => {
-                    if out.send(Message::Status(status)).await.is_err() {
-                        return;
-                    }
-                }
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return,
-            }
-        }
+    iced::stream::channel(16, async move |mut out| {
+        while out
+            .send(Message::Notification(engine.next_notification().await))
+            .await
+            .is_ok()
+        {}
     })
 }
 
@@ -1385,35 +1128,6 @@ fn stats_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
 
 fn cursor_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
     watch_stream(engine.0.viewer_cursor(), |_| Message::ViewerCursorChanged)
-}
-
-fn nearby_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
-    let engine = engine.0.clone();
-    iced::stream::channel(16, async move |mut out| {
-        let Ok(mut nearby) = on_runtime(move || async move { engine.net().nearby().await }).await
-        else {
-            return;
-        };
-        use iced::futures::StreamExt;
-        while let Some(event) = nearby.next().await {
-            if out.send(Message::Nearby(event)).await.is_err() {
-                return;
-            }
-        }
-    })
-}
-
-fn pairing_stream(engine: &EngineRef) -> impl Stream<Item = Message> + use<> {
-    let engine = engine.0.clone();
-    iced::stream::channel(4, async move |mut out| {
-        let mut incoming = engine.net().listen_for_pairing();
-        while let Some(attempt) = incoming.recv().await {
-            let attempt = Attempt(Arc::new(Mutex::new(Some(attempt))));
-            if out.send(Message::IncomingPair(attempt)).await.is_err() {
-                return;
-            }
-        }
-    })
 }
 
 fn theme(app: &App, _window: window::Id) -> Theme {

@@ -1,45 +1,33 @@
 use super::*;
-use serde_json::json;
-
-#[tokio::test]
-async fn cancel_pairing_aborts_network_work_and_invalidates_stale_completion() {
-    for stage in [Stage::Connecting, Stage::Confirm, Stage::Waiting] {
-        let task = tokio::spawn(std::future::pending::<()>());
-        let mut state = State {
-            pairing: Some(Pairing {
-                id: "peer".into(),
-                name: "Peer".into(),
-                code: String::new(),
-                incoming: false,
-                stage,
-            }),
-            pairing_generation: 4,
-            pairing_task: Some(task.abort_handle()),
-            ..State::default()
-        };
-        assert!(state.cancel_pairing().is_none());
-        assert!(state.pairing.is_none());
-        assert!(state.pairing_task.is_none());
-        assert_eq!(state.pairing_generation, 5);
-        assert!(task.await.unwrap_err().is_cancelled());
-    }
-}
+use legato_engine::desktop::Stage;
+use serde_json::{Value, json};
 
 #[test]
 fn settings_edit_only_the_requested_field_and_reject_invalid_values() {
     let mut c = Config::default();
     c.control.controller = Some("peer".into());
-    setting(&mut c, "clipboard", json!(false)).unwrap();
+    let mut edit = |key: &str, value: Value| -> Result<()> {
+        let command = serde_json::from_value(json!({"action":"setting","key":key,"value":value}))?;
+        let Command::Setting(setting) = command else {
+            unreachable!()
+        };
+        setting.apply(&mut c)
+    };
+    edit("clipboard", json!(false)).unwrap();
+    assert!(edit("push_distance", json!(-1)).is_err());
+    assert!(edit("remap", json!("auto")).is_err());
+    edit("remap", json!(false)).unwrap();
     assert!(!c.clipboard.enabled);
     assert_eq!(c.control.controller.as_deref(), Some("peer"));
-    assert!(setting(&mut c, "push_distance", json!(-1)).is_err());
-    assert!(setting(&mut c, "remap", json!("auto")).is_err());
-    setting(&mut c, "remap", json!(false)).unwrap();
     assert_eq!(c.keys.remap, Remap::None);
-    setting(&mut c, "controller", Value::Null).unwrap();
-    let before = c.control.updated_at;
-    setting(&mut c, "controller", json!("local")).unwrap();
-    assert!(c.control.updated_at > before);
+    let command =
+        serde_json::from_value(json!({"action":"setting","key":"controller","value":null}))
+            .unwrap();
+    let Command::Setting(setting) = command else {
+        unreachable!()
+    };
+    setting.apply(&mut c).unwrap();
+    assert!(c.control.controller.is_none());
 }
 
 #[test]
@@ -77,17 +65,17 @@ fn notices_keep_the_latest_and_failures_are_not_repeated() {
 fn key_mapping_helpers_add_replace_remove_and_validate() {
     let mut c = Config::default();
     let first = parse_key_mapping(Target::Windows, "CapsLock", "ControlLeft").unwrap();
-    add_key_mapping(&mut c, first);
+    c.add_key_mapping(first);
     assert_eq!(c.keys.mappings, [first]);
 
     // Mapping the same key for the same target replaces the older mapping.
     let replaced = parse_key_mapping(Target::Windows, "CapsLock", "Escape").unwrap();
-    add_key_mapping(&mut c, replaced);
+    c.add_key_mapping(replaced);
     assert_eq!(c.keys.mappings, [replaced]);
 
     // Mapping the same key for a different target keeps both.
     let on_mac = parse_key_mapping(Target::Mac, "CapsLock", "Fn").unwrap();
-    add_key_mapping(&mut c, on_mac);
+    c.add_key_mapping(on_mac);
     assert_eq!(c.keys.mappings, [replaced, on_mac]);
 
     // Snapshot formats labels for the Mac keyboard (from) and target OS (to).
@@ -112,7 +100,7 @@ fn key_mapping_helpers_add_replace_remove_and_validate() {
         ]
     );
 
-    remove_key_mapping(&mut c, replaced);
+    c.remove_key_mapping(replaced);
     assert_eq!(c.keys.mappings, [on_mac]);
 
     assert!(parse_key_mapping(Target::Windows, "NotAKey", "Escape").is_err());
@@ -203,7 +191,7 @@ fn snapshot_fixture_matches_the_swift_contract() {
         pairing: Some(Pairing {
             id: "new".into(),
             name: "Nearby PC".into(),
-            code: "042916".into(),
+            code: Some(42_916),
             incoming: true,
             stage: Stage::Confirm,
         }),
@@ -367,148 +355,4 @@ fn panel_commands_forward_opaque_ids_and_reject_bad_values() {
         serde_json::from_str::<Command>(r#"{"action":"save_diagnostics"}"#),
         Ok(Command::SaveDiagnostics)
     ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn pairing_requests_are_accepted_only_while_adding_a_device() {
-    use legato_net::{Net, NetConfig};
-    use legato_proto::Os;
-    use std::time::Duration;
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut nodes = Vec::new();
-    for name in ["a", "b"] {
-        nodes.push(
-            Net::start(NetConfig {
-                store_dir: Some(dir.path().join(name)),
-                name: name.into(),
-                os: Os::MacOs,
-                app_version: "test".into(),
-                relays: false,
-                mdns: false,
-            })
-            .await
-            .unwrap(),
-        );
-    }
-    let (a, b) = (&nodes[0], &nodes[1]);
-    let state = Shared::default();
-    let refused = async || {
-        let err = a.pair(b.addr()).await.unwrap_err();
-        assert!(
-            format!("{err:#}").contains("not in pairing mode"),
-            "{err:#}"
-        );
-    };
-
-    // Closed until the sheet opens.
-    refused().await;
-
-    listen_for_pairing(&state, b, true);
-    listen_for_pairing(&state, b, true); // Opening twice keeps one listener.
-    let theirs = a.pair(b.addr()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while lock(&state).attempt.is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let pairing = lock(&state).pairing.clone().unwrap();
-    assert!(pairing.incoming && pairing.name == "a");
-
-    // Closing the sheet refuses new requests but keeps the one being confirmed.
-    listen_for_pairing(&state, b, false);
-    assert!(lock(&state).listening.is_none());
-    assert!(lock(&state).attempt.is_some());
-    drop(lock(&state).cancel_pairing());
-    drop(theirs);
-    refused().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn status_updates_live_path_and_clears_peer_issues() {
-    use legato_net::{PathKind, PeerIssue};
-    use std::time::Duration;
-
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::start(Some(dir.path().to_path_buf()), "test")
-        .await
-        .unwrap();
-    let state = Shared::default();
-    let peer = legato_net::Store::open(dir.path().join("peer"))
-        .unwrap()
-        .identity()
-        .unwrap()
-        .public();
-
-    // Actionable connection issue is stored on the peer.
-    on_status(
-        &engine,
-        &state,
-        Status::PeerIssue {
-            id: peer,
-            issue: PeerIssue::ProtocolMismatch {
-                peer_protocol: 12,
-                peer_version: "0.3.0-alpha.30".into(),
-                our_protocol: 13,
-            },
-        },
-    );
-    assert!(
-        lock(&state)
-            .peer_issues
-            .get(&peer)
-            .is_some_and(|text| text.contains("0.3.0-alpha.30"))
-    );
-
-    // Connecting clears the issue and records the initial path (e.g. relay).
-    on_status(
-        &engine,
-        &state,
-        Status::PeerConnected {
-            id: peer,
-            name: "PC".into(),
-            os: Os::Windows,
-            path: Some((PathKind::Relay, Duration::from_millis(45))),
-        },
-    );
-    assert!(!lock(&state).peer_issues.contains_key(&peer));
-    assert!(
-        lock(&state)
-            .connections
-            .get(&peer)
-            .and_then(|p| p.as_deref())
-            .is_some_and(|text| text.contains("relay"))
-    );
-
-    // Path upgrade updates the stored path in place.
-    on_status(
-        &engine,
-        &state,
-        Status::PeerPathChanged {
-            id: peer,
-            path: Some((PathKind::Direct, Duration::from_millis(2))),
-        },
-    );
-    assert!(
-        lock(&state)
-            .connections
-            .get(&peer)
-            .and_then(|p| p.as_deref())
-            .is_some_and(|text| text.contains("direct"))
-    );
-
-    // Stopping sharing clears both connections and peer issues.
-    on_status(
-        &engine,
-        &state,
-        Status::PeerIssue {
-            id: peer,
-            issue: PeerIssue::NotPaired,
-        },
-    );
-    on_status(&engine, &state, Status::Sharing(false));
-    assert!(lock(&state).connections.is_empty());
-    assert!(lock(&state).peer_issues.is_empty());
 }

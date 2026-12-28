@@ -13,6 +13,7 @@ use iced_m3::Theme;
 use iced_test::simulator;
 use legato_core::keymap::usage;
 use legato_engine::config::{Config, Key, KeyMapping, Neighbor, Target};
+use legato_engine::desktop::Connection;
 use legato_net::PathKind;
 use legato_proto::{Display, Os, Rect, Screens};
 
@@ -76,20 +77,26 @@ fn model(page: Page) -> Model {
         },
         version: "0.1.0".into(),
         state_dir: r"C:\Users\tommy\AppData\Roaming\tvolk131\Legato\data".into(),
-        sharing: true,
         audio: Default::default(),
         diagnostics: Default::default(),
         report: Default::default(),
-        paired: vec![Paired {
-            device: mac,
-            connection: Some(Some((PathKind::Direct, Duration::from_millis(2)))),
-            issue: None,
-        }],
-        nearby: vec![Device {
-            id: id(4),
-            name: "Jane's Laptop".into(),
-            os: Some(Os::Windows),
-        }],
+        desktop: legato_engine::desktop::State {
+            sharing: true,
+            paired: vec![Paired {
+                device: mac,
+                connection: Connection::Connected(Some((
+                    PathKind::Direct,
+                    Duration::from_millis(2),
+                ))),
+            }],
+            nearby: vec![Device {
+                id: id(4),
+                name: "Jane's Laptop".into(),
+                os: Some(Os::Windows),
+            }],
+            known,
+            ..Default::default()
+        },
         pairing: None,
         pairing_open: false,
         add_device_open: false,
@@ -105,15 +112,11 @@ fn model(page: Page) -> Model {
             ],
             native_per_desk: 1.5,
         },
-        known,
-        placed_us: HashMap::new(),
         viewing: None,
         display_options: None,
         display_options_open: false,
         key_mapping: None,
         key_mapping_open: false,
-        active: None,
-        problems: vec![],
         transfer_failures: vec![],
         notice: None,
         autostart: Some(false),
@@ -256,7 +259,7 @@ fn devices_page_lists_paired_devices_and_offers_to_add_one() {
 #[test]
 fn with_nothing_paired_the_page_points_to_adding_a_device() {
     let mut m = model(Page::Devices);
-    m.paired.clear();
+    m.desktop.paired.clear();
     let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
     snapshot(&mut ui, "devices-empty");
     assert!(ui.find("Connect your first device").is_ok());
@@ -277,7 +280,7 @@ fn with_nothing_paired_the_page_points_to_adding_a_device() {
 fn the_add_device_dialog_lists_unpaired_devices_nearby() {
     let mut m = model(Page::Devices);
     m.add_device_open = true;
-    let jane = m.nearby[0].id;
+    let jane = m.desktop.nearby[0].id;
     let mut ui = simulator(crate::view::root(&m));
     snapshot(&mut ui, "add-device");
     assert!(ui.find("Jane's Laptop").is_ok());
@@ -290,7 +293,7 @@ fn the_add_device_dialog_lists_unpaired_devices_nearby() {
         "{messages:?}"
     );
     // With none nearby, it says it's looking (the only spinner, while it's open).
-    m.nearby.clear();
+    m.desktop.nearby.clear();
     let mut ui = simulator(crate::view::root(&m));
     assert!(ui.find("Looking for Legato on this network…").is_ok());
     ui.click("Close").unwrap();
@@ -317,6 +320,7 @@ fn the_navigation_rail_expands_to_show_labels_beside_icons() {
 fn pairing_dialog_shows_the_code_and_confirms() {
     let mut m = model(Page::Devices);
     m.pairing = Some(Pairing {
+        id: id(4).to_string(),
         name: "Jane's Laptop".into(),
         code: Some(42_917),
         incoming: true,
@@ -340,7 +344,7 @@ fn pairing_dialog_shows_the_code_and_confirms() {
 #[test]
 fn arrangement_page_draws_the_editor() {
     let m = model(Page::Arrangement);
-    let editor = crate::view::editor(&m);
+    let editor = m.desktop.editor(&m.local, &m.config);
     assert_eq!(editor.local.len(), 3);
     assert_eq!(editor.primary, Some(1));
     // The MacBook sits centred below the middle monitor, in desk units.
@@ -356,7 +360,7 @@ fn arrangement_page_draws_the_editor() {
 fn unplaced_peers_are_parked_beside_the_displays() {
     let mut m = model(Page::Arrangement);
     m.config.neighbors.clear();
-    let editor = crate::view::editor(&m);
+    let editor = m.desktop.editor(&m.local, &m.config);
     let mac = &editor.peers[0];
     assert!(!mac.placed);
     assert!(
@@ -492,9 +496,9 @@ fn unpair_is_secondary_and_the_confirmation_can_be_cancelled() {
     ui.click("Unpair…").unwrap();
     assert!(
         ui.into_messages()
-            .any(|msg| matches!(msg, Message::Unpair(id) if id == m.paired[0].device.id))
+            .any(|msg| matches!(msg, Message::Unpair(id) if id == m.desktop.paired[0].device.id))
     );
-    m.unpair = Some(m.paired[0].device.clone());
+    m.unpair = Some(m.desktop.paired[0].device.clone());
     m.unpair_open = true;
     for (dark, accept) in [(false, false), (true, true)] {
         let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
@@ -557,7 +561,7 @@ fn settings_rows_fit_compact_width_and_disabled_login_cannot_be_toggled() {
 #[test]
 fn discovery_and_offline_states_explain_how_to_connect() {
     let mut m = model(Page::Devices);
-    m.nearby.clear();
+    m.desktop.nearby.clear();
     m.add_device_open = true;
     let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
     snapshot_theme(&mut ui, "discovery-empty-dark", true);
@@ -578,9 +582,9 @@ fn discovery_and_offline_states_explain_how_to_connect() {
             .any(|msg| matches!(msg, Message::AddDevice(false)))
     );
     m.add_device_open = false;
-    m.paired[0].connection = None;
+    m.desktop.paired[0].connection = Connection::Offline;
     for sharing in [false, true] {
-        m.sharing = sharing;
+        m.desktop.sharing = sharing;
         let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
         snapshot_theme(
             &mut ui,
@@ -610,7 +614,7 @@ fn discovery_and_offline_states_explain_how_to_connect() {
 #[test]
 fn control_mode_can_be_limited_to_one_device() {
     let m = model(Page::Settings);
-    let mac = m.paired[0].device.id.to_string();
+    let mac = m.desktop.paired[0].device.id.to_string();
     let mut ui = sized_simulator((1024.0, 1600.0), crate::view::root(&m));
     ui.click("Any device").unwrap();
     ui.click("Only Tommy's MacBook Pro").unwrap();
@@ -649,8 +653,8 @@ fn compact_device_rows_keep_identity_and_actions_readable() {
     ] {
         let mut m = model(Page::Devices);
         m.rail_expanded = expanded;
-        m.paired[0].device.name = device_name.into();
-        let peer = m.paired[0].device.id;
+        m.desktop.paired[0].device.name = device_name.into();
+        let peer = m.desktop.paired[0].device.id;
         let mut ui = sized_simulator((width, 480.0), crate::view::root(&m));
         snapshot(&mut ui, name);
         let label = ui.find(device_name).unwrap().bounds();
@@ -684,16 +688,15 @@ fn compact_device_rows_keep_identity_and_actions_readable() {
 #[test]
 fn controller_picker_scales_and_preserves_saved_prefixes() {
     let mut m = model(Page::Settings);
-    m.paired.extend((10..15).map(|n| Paired {
+    m.desktop.paired.extend((10..15).map(|n| Paired {
         device: Device {
             id: id(n),
             name: format!("Workstation {n} — Development and Design"),
             os: Some(Os::Windows),
         },
-        connection: None,
-        issue: None,
+        connection: Connection::Offline,
     }));
-    m.config.control.controller = Some(m.paired[0].device.id.to_string()[..12].into());
+    m.config.control.controller = Some(m.desktop.paired[0].device.id.to_string()[..12].into());
     let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
     snapshot_theme(&mut ui, "settings-compact-many-devices", true);
     let target = ui.click("Only Tommy's MacBook Pro").unwrap();
@@ -718,7 +721,7 @@ fn controller_picker_scales_and_preserves_saved_prefixes() {
     ui.click("Only Tommy's MacBook Pro").unwrap();
     ui.tap_key(iced::keyboard::key::Named::End);
     ui.tap_key(iced::keyboard::key::Named::Enter);
-    assert!(ui.into_messages().any(|msg| matches!(msg, Message::ControlMode(Some(id)) if id == m.paired.last().unwrap().device.id.to_string())));
+    assert!(ui.into_messages().any(|msg| matches!(msg, Message::ControlMode(Some(id)) if id == m.desktop.paired.last().unwrap().device.id.to_string())));
 
     m.config.control.controller = Some("unavailable-controller".into());
     let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
@@ -737,7 +740,7 @@ fn compact_arrangement_fits_and_separates_unplaced_instructions() {
         let mut m = model(Page::Arrangement);
         if unplaced {
             m.config.neighbors.clear();
-            m.paired[0].device.name =
+            m.desktop.paired[0].device.name =
                 "Tommy's MacBook Pro — Personal Development and Design".into();
         }
         let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
@@ -758,7 +761,7 @@ fn compact_arrangement_fits_and_separates_unplaced_instructions() {
         if unplaced {
             let hint = format!(
                 "Drag {} next to one of this device's displays.",
-                m.paired[0].device.name
+                m.desktop.paired[0].device.name
             );
             let note = ui.find(hint).unwrap();
             assert_eq!(note.visible_bounds(), Some(note.bounds()));
@@ -770,7 +773,7 @@ fn compact_arrangement_fits_and_separates_unplaced_instructions() {
 #[test]
 fn connected_devices_can_be_sent_files() {
     let m = model(Page::Devices);
-    let mac = m.paired[0].device.id;
+    let mac = m.desktop.paired[0].device.id;
     let mut ui = simulator(crate::view::root(&m));
     ui.click("Send files…").unwrap();
     let messages: Vec<_> = ui.into_messages().collect();
@@ -841,9 +844,10 @@ fn many_transfer_failures_remain_scrollable_and_leave_room_for_the_page() {
 
 #[test]
 fn arrangement_keeps_long_diagnostics_scrollable_without_hiding_the_canvas() {
-    let mut m = model(Page::Arrangement);
-    m.problems = (0..20).map(|n| format!("Diagnostic message {n}")).collect();
-    let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
+    let m = model(Page::Arrangement);
+    let mut layout = m.desktop.editor(&m.local, &m.config);
+    layout.problems = (0..20).map(|n| format!("Diagnostic message {n}")).collect();
+    let mut ui = sized_simulator((640.0, 480.0), crate::view::arrangement_view(&m, layout));
     let canvas = ui
         .find(iced::widget::Id::new("arrangement-canvas"))
         .unwrap()
@@ -879,7 +883,7 @@ fn arrangement_keeps_long_diagnostics_scrollable_without_hiding_the_canvas() {
 #[test]
 fn a_connected_mac_can_be_shown_as_a_display_on_windows() {
     let mut m = model(Page::Devices);
-    let mac = m.paired[0].device.id;
+    let mac = m.desktop.paired[0].device.id;
     let mut ui = simulator(crate::view::root(&m));
     ui.click("Show as display").unwrap();
     let messages: Vec<_> = ui.into_messages().collect();
@@ -987,7 +991,7 @@ fn the_stats_panel_sits_in_the_corner() {
 
 fn with_display_options(placement: legato_engine::config::Placement) -> Model {
     let mut m = model(Page::Devices);
-    let mac = m.paired[0].device.id;
+    let mac = m.desktop.paired[0].device.id;
     let mut options = crate::model::DisplayOptions::from_config(mac, &m.config.extend);
     options.placement = placement;
     options.display = 2;
@@ -1324,8 +1328,7 @@ async fn cursor_watch_wakes_a_stationary_viewer_and_notifications_carry_no_stale
 #[test]
 fn devices_page_shows_peer_issue_and_live_path_status() {
     let mut m = model(Page::Devices);
-    m.paired[0].connection = None;
-    m.paired[0].issue = Some(legato_engine::describe_peer_issue(
+    m.desktop.paired[0].connection = Connection::Issue(legato_engine::describe_peer_issue(
         &legato_net::PeerIssue::NotPaired,
     ));
     {
@@ -1339,14 +1342,15 @@ fn devices_page_shows_peer_issue_and_live_path_status() {
         );
     }
 
-    m.paired[0].issue = None;
-    m.paired[0].connection = Some(Some((PathKind::Relay, Duration::from_millis(42))));
+    m.desktop.paired[0].connection =
+        Connection::Connected(Some((PathKind::Relay, Duration::from_millis(42))));
     {
         let mut ui = simulator(crate::view::root(&m));
         assert!(ui.find("macOS · Connected via relay · 42 ms").is_ok());
     }
 
-    m.paired[0].connection = Some(Some((PathKind::Direct, Duration::from_millis(2))));
+    m.desktop.paired[0].connection =
+        Connection::Connected(Some((PathKind::Direct, Duration::from_millis(2))));
     {
         let mut ui = simulator(crate::view::root(&m));
         assert!(ui.find("macOS · Connected · 2 ms").is_ok());

@@ -9,8 +9,8 @@ use iced_m3::{
     button, button_group, card, icon_button, list, list_item, loading_indicator, menu,
     navigation_rail, slider, snackbar, split_button, switch, typography,
 };
-use legato_engine::arrange;
 use legato_engine::config::{Remap, Target};
+use legato_engine::desktop::Connection;
 use legato_net::PathKind;
 use legato_proto::{Os, format_pairing_code};
 
@@ -55,7 +55,7 @@ fn window_contents(m: &Model, size: Size) -> Element<'_, Message> {
     .expanded(expanded)
     .on_select(Message::Page);
 
-    let sharing = switch(m.sharing)
+    let sharing = switch(m.desktop.sharing)
         .label("Sharing")
         .on_toggle(Message::ToggleSharing);
     let body = column![
@@ -277,7 +277,7 @@ fn transfer_failures(m: &Model) -> Option<Element<'_, Message>> {
 }
 
 fn devices(m: &Model, width: f32) -> Element<'_, Message> {
-    let paired: Element<'_, Message> = if m.paired.is_empty() {
+    let paired: Element<'_, Message> = if m.desktop.paired.is_empty() {
         column![
             typography("Connect your first device", TypeScale::TitleMedium),
             body(
@@ -287,24 +287,27 @@ fn devices(m: &Model, width: f32) -> Element<'_, Message> {
         .spacing(8)
         .into()
     } else {
-        list(m.paired.iter().map(|p| {
-            let status = match (&p.connection, m.active == Some(p.device.id)) {
-                (Some(_), true) => "Connected · in use".to_string(),
-                (Some(Some((PathKind::Direct, rtt))), false) => {
+        list(m.desktop.paired.iter().map(|p| {
+            let status = match &p.connection {
+                Connection::Connected(_) if m.desktop.active == Some(p.device.id) => {
+                    "Connected · in use".into()
+                }
+                Connection::Connected(Some((PathKind::Direct, rtt))) => {
                     format!("Connected · {:.0} ms", rtt.as_secs_f64() * 1000.0)
                 }
-                (Some(Some((PathKind::Relay, rtt))), false) => {
+                Connection::Connected(Some((PathKind::Relay, rtt))) => {
                     format!("Connected via relay · {:.0} ms", rtt.as_secs_f64() * 1000.0)
                 }
-                (Some(None), false) => "Connected".to_string(),
-                (None, _) if m.sharing => p.issue.clone().unwrap_or_else(|| {
+                Connection::Connected(None) => "Connected".into(),
+                Connection::Issue(text) => text.clone(),
+                Connection::Offline if m.desktop.sharing => {
                     "Not connected · Open Legato there and check that both devices are online."
-                        .to_string()
-                }),
-                (None, _) => "Sharing is off · Turn on Sharing to reconnect.".to_string(),
+                        .into()
+                }
+                Connection::Offline => "Sharing is off · Turn on Sharing to reconnect.".into(),
             };
             let send = button("Send files…").variant(ButtonVariant::Tonal);
-            let send = if p.connection.is_some() {
+            let send = if p.connected() {
                 send.on_press(Message::SendFiles(p.device.id))
             } else {
                 send
@@ -361,7 +364,7 @@ fn devices(m: &Model, width: f32) -> Element<'_, Message> {
     // Adding one is the way forward until something's paired. The badge counts unpaired
     // devices nearby, so a new one gets noticed without anything animating on the page.
     let add = button("Add a device…")
-        .variant(if m.paired.is_empty() {
+        .variant(if m.desktop.paired.is_empty() {
             ButtonVariant::Filled
         } else {
             ButtonVariant::Tonal
@@ -382,7 +385,7 @@ fn devices(m: &Model, width: f32) -> Element<'_, Message> {
         heading("Paired devices"),
         paired,
         container(add).padding([8, 0]),
-        (!m.paired.is_empty())
+        (!m.desktop.paired.is_empty())
             .then(|| body("Drop files on this window to send them to the device you're using.")),
     ]
     .spacing(8)
@@ -406,7 +409,10 @@ fn unpair_dialog(m: &Model) -> iced_m3::Dialog<'_, Message> {
 
 /// Legato devices on this network that aren't paired with this one.
 fn unpaired(m: &Model) -> impl Iterator<Item = &crate::model::Device> {
-    m.nearby.iter().filter(|n| m.paired(&n.id).is_none())
+    m.desktop
+        .nearby
+        .iter()
+        .filter(|n| m.desktop.paired(&n.id).is_none())
 }
 
 /// Unpaired devices nearby, to pair with. While none are found it shows a spinner: the
@@ -456,37 +462,26 @@ fn add_device_dialog(m: &Model) -> iced_m3::Dialog<'_, Message> {
     .on_dismiss(Message::AddDevice(false))
 }
 
-/// The editor's view of this machine and its paired peers, positioned by the settings.
-pub fn editor(m: &Model) -> Editor {
-    let known: Vec<_> = m
-        .paired
-        .iter()
-        .filter_map(|p| {
-            let screens = m.known.get(&p.device.id)?;
-            Some(arrange::EditorPeer {
-                id: p.device.id,
-                name: &p.device.name,
-                screens,
-                placed_us_at: m.placed_us.get(&p.device.id).copied(),
-            })
-        })
-        .collect();
-    let editor = arrange::Editor::new(&m.local, &known, &m.config);
-    Editor {
-        local: editor.local,
-        primary: editor.primary,
-        peers: editor.peers,
-    }
+fn arrangement(m: &Model) -> Element<'_, Message> {
+    arrangement_view(m, m.desktop.editor(&m.local, &m.config))
 }
 
-fn arrangement(m: &Model) -> Element<'_, Message> {
+pub(super) fn arrangement_view(
+    m: &Model,
+    layout: legato_engine::arrange::Editor,
+) -> Element<'_, Message> {
     let missing: Vec<_> = m
+        .desktop
         .paired
         .iter()
-        .filter(|p| !m.known.contains_key(&p.device.id))
+        .filter(|p| !m.desktop.known.contains_key(&p.device.id))
         .map(|p| p.device.name.clone())
         .collect();
-    let editor = editor(m);
+    let editor = Editor {
+        local: layout.local,
+        primary: layout.primary,
+        peers: layout.peers,
+    };
     let unplaced: Vec<_> = editor
         .peers
         .iter()
@@ -506,7 +501,7 @@ fn arrangement(m: &Model) -> Element<'_, Message> {
             missing.join(", ")
         )));
     }
-    for problem in &m.problems {
+    for problem in &layout.problems {
         notes = notes.push(body(problem.clone()));
     }
     column![
@@ -759,7 +754,7 @@ fn control_mode(m: &Model, width: f32) -> Element<'_, Message> {
         (None, "Any device".to_string()),
         (Some(this.clone()), "Only this device".to_string()),
     ];
-    for p in &m.paired {
+    for p in &m.desktop.paired {
         choices.push((
             Some(p.device.id.to_string()),
             format!("Only {}", p.device.name),
@@ -768,7 +763,7 @@ fn control_mode(m: &Model, width: f32) -> Element<'_, Message> {
     // Normalise a stored id prefix to the full id it matches.
     let selected = m.config.control.controller.as_ref().map(|c| {
         std::iter::once(this.clone())
-            .chain(m.paired.iter().map(|p| p.device.id.to_string()))
+            .chain(m.desktop.paired.iter().map(|p| p.device.id.to_string()))
             .find(|id| id.starts_with(c.as_str()))
             .unwrap_or_else(|| c.clone())
     });
@@ -840,7 +835,7 @@ fn display_options_dialog(m: &Model) -> iced_m3::Dialog<'_, Message> {
     let Some(o) = m.display_options.clone() else {
         return dialog(column![]);
     };
-    let name = m.name_of(&o.peer);
+    let name = m.desktop.name_of(&o.peer);
     let displays = m.displays();
     // What choosing something sends: these options with that one thing changed.
     let change = |set: &dyn Fn(&mut DisplayOptions)| {
@@ -1055,7 +1050,7 @@ fn pairing_dialog(m: &Model) -> iced_m3::Dialog<'_, Message> {
                 format!("Pair with \"{}\"?", p.name)
             },
             p.code.map(format_pairing_code),
-            p.stage.clone(),
+            p.stage,
             p.name.clone(),
         ),
         None => (String::new(), None, PairingStage::Connecting, String::new()),

@@ -1,12 +1,10 @@
 //! Everything the views show, as plain data (so views can be tested without an engine).
 
-use std::collections::HashMap;
-use std::time::Duration;
-
 use legato_engine::Config;
 use legato_engine::config::{Key, KeyMapping, MovingSize, Placement, Quality, Resolution, Target};
+pub use legato_engine::desktop::{Device, Paired, Pairing, Stage as PairingStage};
 use legato_engine::diagnostics::Dashboard;
-use legato_net::{EndpointId, PathKind};
+use legato_net::EndpointId;
 use legato_proto::{Os, Screens};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,40 +27,6 @@ pub enum Report {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Device {
-    pub id: EndpointId,
-    pub name: String,
-    pub os: Option<Os>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Paired {
-    pub device: Device,
-    /// Connection path while connected.
-    pub connection: Option<Option<(PathKind, Duration)>>,
-    /// Actionable reason this peer couldn't connect (cleared on connect or stop).
-    pub issue: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PairingStage {
-    /// Showing the code; waiting for this user to confirm.
-    Confirm,
-    /// This user confirmed; waiting for the other device.
-    Waiting,
-    /// Connecting to the other device to get a code.
-    Connecting,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Pairing {
-    pub name: String,
-    pub code: Option<u32>,
-    pub incoming: bool,
-    pub stage: PairingStage,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub page: Page,
     /// The navigation rail shows its destinations' labels beside their icons.
@@ -70,12 +34,10 @@ pub struct Model {
     pub this: Device,
     pub version: String,
     pub state_dir: String,
-    pub sharing: bool,
+    pub desktop: legato_engine::desktop::State,
     pub audio: crate::audio::Panel,
     pub diagnostics: Dashboard,
     pub report: Report,
-    pub paired: Vec<Paired>,
-    pub nearby: Vec<Device>,
     /// The dialog stays mounted while closing, so its content is kept here.
     pub pairing: Option<Pairing>,
     pub pairing_open: bool,
@@ -88,12 +50,6 @@ pub struct Model {
     /// A slider drag that has not been committed yet.
     pub push_distance: Option<f64>,
     pub local: Screens,
-    pub known: HashMap<EndpointId, Screens>,
-    /// Where peers have placed this machine, for mirroring their arrangement.
-    pub placed_us: HashMap<EndpointId, legato_proto::Point>,
-    /// Which peer this machine is driving, or which peer drives it.
-    pub active: Option<EndpointId>,
-    pub problems: Vec<String>,
     /// Transfer failures stay visible on every page until individually dismissed.
     pub transfer_failures: Vec<String>,
     pub notice: Option<(u64, String)>,
@@ -187,19 +143,13 @@ impl DisplayOptions {
 }
 
 impl Model {
-    pub fn paired(&self, id: &EndpointId) -> Option<&Paired> {
-        self.paired.iter().find(|p| &p.device.id == id)
-    }
-
     pub fn connected(&self) -> impl Iterator<Item = &Paired> {
-        self.paired.iter().filter(|p| p.connection.is_some())
+        self.desktop.paired.iter().filter(|p| p.connected())
     }
 
     /// Whether this machine can show `peer`'s extra display: only Windows shows a Mac's.
     pub fn can_view(&self, peer: &Paired) -> bool {
-        self.this.os == Some(Os::Windows)
-            && peer.device.os == Some(Os::MacOs)
-            && peer.connection.is_some()
+        self.this.os == Some(Os::Windows) && peer.device.os == Some(Os::MacOs) && peer.connected()
     }
 
     /// This machine's displays, left to right as `legato doctor` numbers them.
@@ -207,18 +157,6 @@ impl Model {
         let mut displays = self.local.displays.clone();
         displays.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
         displays
-    }
-
-    pub fn name_of(&self, id: &EndpointId) -> String {
-        self.paired(id)
-            .map(|p| p.device.name.clone())
-            .or_else(|| {
-                self.nearby
-                    .iter()
-                    .find(|n| &n.id == id)
-                    .map(|n| n.name.clone())
-            })
-            .unwrap_or_else(|| id.fmt_short().to_string())
     }
 }
 

@@ -29,8 +29,13 @@ Windows; the opposite direction and Linux are outside the supported scope.
 
 The Windows app runs Iced on its main thread and bridges to the engine's Tokio
 runtime. The Mac app is SwiftUI: it calls the bridge off the main thread, and the
-engine notifies it when its state changes. Both front ends edit the arrangement
-with `legato_engine::arrange`. Native capture has its own event-tap or Windows hook/message-loop thread.
+engine notifies it when its state changes. Both apps read `legato_engine::desktop::State`
+for devices, input ownership, pairing and peer displays. The engine updates these
+facts before publishing events. A busy UI can skip intermediate revisions and
+read the latest state. Transfer notifications, file reveals and viewer closure
+are consumed separately in order. Settings and physical displays have their own
+change subscriptions, as do audio, diagnostics and video. Both apps use the
+same engine commands for pairing, forgetting, positioning and settings edits. Native capture has its own event-tap or Windows hook/message-loop thread.
 Capture runs the pure controller synchronously so it can immediately swallow or
 pass each OS event. Injection and clipboard work are kept off the UI loop.
 The app and CLI use the same engine and state-directory lock; quit the tray app

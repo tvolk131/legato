@@ -8,7 +8,6 @@ use clap::{Parser, Subcommand};
 use legato_core::{Align, Side};
 use legato_engine::{Engine, Status};
 use legato_net::{Net, PairedPeer};
-use tokio::sync::broadcast::error::RecvError;
 
 mod audio;
 mod commands;
@@ -211,7 +210,6 @@ async fn run(home: &Option<PathBuf>, audio: audio::Options) -> Result<()> {
     if engine.net().paired_peers().is_empty() {
         bail!("no paired devices yet: run `legato pair` on both devices first");
     }
-    let mut status = engine.subscribe();
     let route = audio.resolve(engine.net())?;
     engine.start_sharing_with_audio(route)?;
     tracing::info!(
@@ -229,26 +227,23 @@ async fn run(home: &Option<PathBuf>, audio: audio::Options) -> Result<()> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            event = status.recv() => match event {
-                Ok(event) => {
-                    if let Some(text) = legato_engine::describe(&event, name_of) {
-                        match &event {
-                            Status::Problem(_)
-                            | Status::PeerIssue { .. }
-                            | Status::FileTransferFailed { .. } => tracing::warn!("{text}"),
-                            Status::Error(e) => {
-                                tracing::error!("{text}");
-                                failed = Some(e.clone());
-                            }
-                            _ => tracing::info!("{text}"),
+            event = engine.next_status() => {
+                if let Some(text) = legato_engine::describe(&event, name_of) {
+                    match &event {
+                        Status::Problem(_)
+                        | Status::LayoutProblem(_)
+                        | Status::PeerIssue { .. }
+                        | Status::FileTransferFailed { .. } => tracing::warn!("{text}"),
+                        Status::Error(e) => {
+                            tracing::error!("{text}");
+                            failed = Some(e.clone());
                         }
-                    }
-                    if event == Status::Sharing(false) {
-                        break;
+                        _ => tracing::info!("{text}"),
                     }
                 }
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => break,
+                if event == Status::Sharing(false) {
+                    break;
+                }
             }
         }
     }
