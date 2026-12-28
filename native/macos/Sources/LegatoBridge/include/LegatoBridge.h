@@ -7,7 +7,8 @@ bool legato_start(void);
 void legato_set_observer(void (*observer)(void));
 char *legato_snapshot(void);
 // Observe only while visible. Callbacks on any thread signal an initial or
-// changed snapshot. Pass NULL to unsubscribe. Reads after removal return JSON null.
+// changed snapshot. Pass NULL to unsubscribe. Audio also supports a one-shot
+// read without an observer. Diagnostics returns JSON null when unsubscribed.
 void legato_watch_audio(void (*observer)(void));
 char *legato_audio_snapshot(void);
 void legato_watch_diagnostics(void (*observer)(void));

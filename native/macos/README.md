@@ -34,6 +34,8 @@ them with the same `bundle.sh`, and signs and notarizes the result; see
   Regenerate them with `LEGATO_UPDATE_FIXTURES=1 cargo test -p legato-swift-bridge`.
 - The engine signals a change and `AppModel` reads one snapshot. The mixer and
   diagnostics use independent watches, active only while their views are visible.
+  The app loads audio outputs once at startup and keeps the latest panel in
+  memory so the menu opens at its previous size while the outputs refresh.
   The `Bridge` actor runs commands and reads off the main thread.
 - Arrangement editing and snapping live in `legato_engine::arrange`, shared with
   the Iced app.
