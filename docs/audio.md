@@ -1,11 +1,13 @@
 # Mirror playback to one computer
 
-Install the same build on all participating computers. The apps support audio
-starting in 0.4.0-alpha.2. Protocol 17 requires updating both ends, including
-CLI users. Audio starts off by default. It works without a virtual display
-and independently of who controls the pointer.
+Install the same build on all participating computers. Protocol 18 requires
+updating both ends, including CLI users. Audio starts off by default. It
+works without a virtual display and independently of who controls the pointer.
 
-**Privacy.** Mirroring can include calls, notifications, browser audio and
+**Only pair computers you trust.** While Sharing is on, any paired desktop
+can start mirroring system audio in either direction without a second prompt
+from Legato. The app shows a notice when another computer selects your
+audio. Mirroring can include calls, notifications, browser audio and
 anything else other apps play, across outputs. Legato excludes its own
 playback, never opens the microphone and never changes the system default.
 It leaves the original sound audible. Protected content may be silent.
@@ -17,22 +19,23 @@ several destinations, so check the selected device before sharing.
 
 ## Play your Windows PC through your Mac
 
-1. Pair the computers and start sharing on both. Open **Audio** on the Mac.
-   Choose a local output, for example **MacBook Pro · Studio Headphones**.
-2. Under **Sources**, turn on the Windows PC. This lets it see the selected
-   output name and play here. The Mac keeps its other device names private.
-3. On the PC open **Audio → Choose output…**. Under **Paired computers**,
-   select the Mac. Choosing it authorizes mirroring system playback to that
-   computer. If you selected it first, **Awaiting approval** means the Mac
-   still needs to connect and allow this PC.
-4. Play a non-sensitive sound at low volume. Look for active meters on both
-   computers. Adjust the PC’s contribution on the Mac. The PC still plays
-   its original sound. Mac apps that already use those headphones need no
-   extra routing.
+Pair the computers and start Sharing on both. Choose one of these ways to
+set up audio.
 
-For more sources, repeat steps 2 and 3 for each paired computer. For the
-reverse direction, select the physical output on Windows and approve the Mac,
-then select **Mirror to** on the Mac. Check **System Settings → Privacy &
+- **From the Mac**, open **Audio** or the menu bar picker. Choose the
+  MacBook speakers or your headphones. If the PC is your only paired
+  computer, you’re done. If you have several, choose the computers to hear
+  under **Sources** in Audio.
+- **From the PC**, open **Audio → Choose output…** and select the Mac.
+  The Mac uses its selected speaker. If it has none selected, it saves its
+  current system output. To switch speakers later, use the Mac.
+
+Play a quiet test sound. Check the meters on both computers and adjust the
+PC’s volume in the Mac’s mixer. The PC still plays the original sound.
+Mac apps that already use those speakers need no extra routing.
+
+To reverse direction, choose the PC’s speakers on Windows or choose
+**Mirror to** on the Mac. Check **System Settings → Privacy &
 Security → Screen & System Audio Recording** for the signed app if macOS
 requests access or playback from the Mac is silent.
 
@@ -44,19 +47,22 @@ requests access or playback from the Mac is silent.
   time. It cannot forward the received mix.
 - A source’s volume and mute controls affect the mirror. On the sender,
   mute pauses capture. On the receiver, mute silences that contribution
-  while continuing to receive it. Disable the source to revoke approval.
+  while continuing to receive it. Disable the source to stop its stream.
 - When the owner’s own apps play elsewhere, enable its local source to add a
   mirrored copy while a remote source participates. Leave this off if those
-  apps already use the chosen output. Switching physical outputs keeps peer
-  approvals and clears this local option.
+  apps already use the chosen output. Switching speakers keeps the selected
+  computers and clears this local option.
 - If a device disconnects, Legato stops playing on it. It never chooses
   replacement speakers. Reconnect it and use **Retry**, or choose a
   different output. **Refresh** updates the list when a device is missing.
-- **Remember this arrangement** is opt-in on each computer. Turn it on at
-  both ends to resume across launches. Temporary choices last until sharing
-  stops. Changing roles clears the previous approvals. Choosing **Off**
-  clears the selection and saved settings on this computer and leaves input
-  sharing running. Unpairing invalidates that pairing’s approval.
+- Both apps save changes automatically. Stopping Sharing pauses audio.
+  Restarting or reconnecting restores the arrangement. If only one computer
+  had saved an arrangement in an older build, select the output again or
+  use **Retry** to apply it to both computers.
+- **Off** clears the selection and stops those streams on both ends. It also
+  works offline and takes effect on the other computer when it reconnects.
+  Other inputs and unrelated sources keep working. A paired computer can
+  start a new arrangement later. To withdraw trust, stop Sharing or unpair.
 
 Open [Diagnostics](diagnostics.md) on the receiver to check buffering, clock
 correction and packet counters. Save a report immediately after a dropout.
@@ -128,9 +134,11 @@ a known signal and silence. Verify only the authorized peers can hear it.
 Disconnect the selected headphones during playback and confirm the log reports
 device loss, the source stops mirroring and no other speaker takes over.
 Check input during that failure. In the apps, switch outputs while dragging
-a window, mute each source separately and revoke one approval. Confirm
-restarting each app restores only remembered selections. Unpair and pair
-again, then confirm both sides must opt in again. Repeat with several sources at different
+a window, mute each source separately and disable one. Set up Windows to Mac
+from just the Mac, then from just the PC. Verify the exact speaker and mix
+survive a restart. Turn audio off while disconnected and confirm it stays off
+after reconnecting. Unpair and pair again, then confirm the old route stays
+inactive until a new choice. Repeat with several sources at different
 volumes and with the viewer, file transfers, sleep/wake and a network change.
 Check for increasing delay during a long session. Use `-v` for end-of-stream
 playout counters. Concealment can include pauses at the end of sounds.

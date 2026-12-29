@@ -56,16 +56,16 @@ The display viewer and display options are Windows-only.
 
 ## Audio and diagnostics
 
-Choose an output in Audio or from the menu bar. A local output waits for you
-to approve at least one paired computer in Sources. That computer also has to
-choose this Mac. Enable the Mac’s own source only if its apps play elsewhere,
-or you’ll hear a second copy. Use each source’s slider and mute button to set
-its contribution to the mix.
+Choose the Mac’s speakers or headphones in Audio or from the menu bar.
+If you have one paired computer, you’ll hear it automatically. If you have
+several, choose which computers to hear under **Sources**. Enable the Mac’s
+own source only if its apps play elsewhere, or you’ll hear a second copy.
 
-Choosing **Mirror to** lets that computer hear this Mac’s system playback,
-including calls and alerts. Audio keeps playing on the Mac. Choose **Off** to
-stop. Turn on **Remember this arrangement** to save the selection and reconnect
-when Legato starts. If the output disappears, reconnect it and use Refresh or Retry.
+With Sharing on, either paired computer can start mirroring system playback,
+including calls and alerts. Choose **Mirror to** to send the Mac’s sound to
+another computer. It stays audible on the Mac. Legato saves the arrangement
+automatically. **Off** stops audio and clears the selection. If the output
+disappears, reconnect it and use Refresh or Retry.
 
 In Diagnostics, **Save last 30 seconds** writes the recent metrics to a file.
 The panel shows the path and can reveal the file in Finder.

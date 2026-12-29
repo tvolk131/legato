@@ -1,5 +1,5 @@
 //! One explicit audio role at a time. A source can mirror to exactly
-//! one paired peer. An output owner mixes approved sources on a single device.
+//! one paired peer. An output owner mixes selected sources on a single device.
 //! Neither role is inferred from input ownership, the viewer, or discovery.
 
 use std::collections::{HashMap, HashSet};
@@ -321,7 +321,7 @@ impl<B: AudioBackend> Router<B> {
         }
         let Some(inbox) = session.audio() else {
             let _ = self.status.send(Status::Problem(format!(
-                "Audio unavailable with {}. Enable audio for this device on both computers.",
+                "Audio unavailable with {}. Check the other computer’s version and sharing mode.",
                 session.remote.name
             )));
             return;

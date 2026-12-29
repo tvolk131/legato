@@ -47,26 +47,37 @@ import Testing
         #expect(audio.output?.name == "MacBook Pro · Studio Headphones")
         #expect(audio.outputs.last?.available == false)
         #expect(audio.sources.first?.level == 48)
-        #expect(!audio.needsApproval && audio.remember)
+        #expect(audio.hasEnabledPeerSource && !audio.needsSourceSelection)
+        #expect(audio.sources.first(where: \.local)?.enabled == false)
         model.audio = audio
         try assertSnapshot("audio", view: AudioView(model: model), size: CGSize(width: 680, height: 670))
 
+        let sources = audio.sources.map {
+            AudioPanel.Source(id: $0.id, name: $0.name, local: $0.local, selectable: $0.selectable,
+                              enabled: false, volume: 100, muted: false, level: 0, active: false)
+        }
         let pending = AudioPanel(selected: audio.selected, outputs: audio.outputs,
-                                 sources: Array(audio.sources.dropFirst()), remember: false,
-                                 status: "Waiting for a source.")
-        #expect(pending.needsApproval)
+                                 sources: sources, status: "Choose which paired computers to hear here.")
+        #expect(!pending.hasEnabledPeerSource && pending.needsSourceSelection)
         model.audio = pending
-        try assertSnapshot("audio-approval-dark", view: AudioView(model: model), size: CGSize(width: 440, height: 660), dark: true)
+        try assertSnapshot("audio-sources-dark", view: AudioView(model: model), size: CGSize(width: 440, height: 660), dark: true)
 
         let sender = AudioPanel.Source(id: "this-mac", name: "MacBook Pro", local: true, selectable: false,
                                        enabled: true, volume: 65, muted: true, level: 0, active: true)
         let longOutput = AudioPanel.Speaker(id: "peer:pc", name: "Windows PC · Studio monitors (High Definition Audio)",
                                             remote: true, available: true)
         let remote = AudioPanel(selected: longOutput.id, outputs: [audio.outputs[0], longOutput, audio.outputs[3]],
-                                sources: [sender], remember: false, status: "Mirroring to Windows PC.")
-        #expect(!remote.needsApproval && remote.output?.remote == true)
+                                sources: [sender], status: "Mirroring to Windows PC.")
+        #expect(!remote.needsSourceSelection && remote.output?.remote == true)
         model.audio = remote
         try assertSnapshot("audio-quick", view: QuickControls(model: model), size: CGSize(width: 350, height: 380))
+
+        model.state.paired.removeLast()
+        model.audio = AudioPanel(selected: nil, outputs: [
+            audio.outputs[0],
+            .init(id: "peer:pc", name: "Windows PC · System output", remote: true, available: true)
+        ], sources: [], status: "Audio is off.")
+        try assertSnapshot("audio-quick-off", view: QuickControls(model: model), size: CGSize(width: 350, height: 380))
     }
 
     @Test func testDiagnosticsPanel() throws {

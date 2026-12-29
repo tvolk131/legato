@@ -1,6 +1,7 @@
 //! Shared presentation model for the two native audio pickers.
 //! IDs are opaque. Always send the ID from the row the user acted on.
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,13 +13,14 @@ use tokio::sync::watch;
 
 use super::{Output, Route};
 
+mod arrangement;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct State {
     /// None means audio is off. Includes unavailable remembered selections in outputs.
     pub selected: Option<String>,
     pub outputs: Vec<Speaker>,
     pub sources: Vec<Source>,
-    pub remember: bool,
     /// Short, user-facing routing or recovery instructions.
     pub status: String,
 }
@@ -28,8 +30,7 @@ pub struct Speaker {
     pub id: String,
     /// Already qualified with the computer name.
     pub name: String,
-    /// Selecting a remote row grants permission to mirror this computer's
-    /// system audio to that peer, once it also agrees. Playback stays audible.
+    /// A remote output mirrors system playback, leaving the original audible.
     pub remote: bool,
     pub available: bool,
 }
@@ -82,9 +83,6 @@ pub enum Command {
     Mute {
         id: String,
         muted: bool,
-    },
-    Remember {
-        remember: bool,
     },
     Retry,
 }
@@ -147,9 +145,14 @@ impl Gain {
 struct Settings {
     selected: Option<String>,
     device_name: String,
-    // Presence means consent. Local consent is separate from every peer.
+    // Only enabled sources have a gain. Local monitoring stays explicit.
     sources: BTreeMap<String, Gain>,
-    remember: bool,
+    // Keep the last edit even for Off, so an offline peer cannot revive an old route.
+    #[serde(default)]
+    revisions: BTreeMap<String, NonZeroU64>,
+    // Previous releases only wrote arrangements with this flag set.
+    #[serde(default, skip_serializing, rename = "remember")]
+    legacy_remember: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,8 +167,23 @@ impl Settings {
         self.selected.as_deref()?.strip_prefix(DEVICE)
     }
 
+    fn clear(&mut self) {
+        self.selected = None;
+        self.device_name.clear();
+        self.sources.clear();
+    }
+
+    fn mirror_to(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.clear();
+            self.sources.insert(LOCAL.into(), Gain::default());
+            self.selected = Some(id.into());
+        }
+    }
+
     fn reconcile(&mut self, peers: &[PairedPeer]) {
         let known = |id: &str| peers.iter().any(|p| key(p) == id);
+        self.revisions.retain(|k, _| known(k));
         match &self.selected {
             Some(_) if self.device().is_some_and(|d| !d.is_empty()) => {
                 self.sources.retain(|k, _| k == LOCAL || known(k));
@@ -173,7 +191,7 @@ impl Settings {
             Some(id) if known(id) && self.sources.contains_key(LOCAL) => {
                 self.sources.retain(|k, _| k == LOCAL);
             }
-            _ => *self = Self::default(),
+            _ => self.clear(),
         }
     }
 
@@ -189,9 +207,9 @@ impl Settings {
         } = serde_json::from_slice(&bytes)?;
         ensure!(
             owner == net.id().to_string()
-                && settings.remember
+                && settings.legacy_remember.take() != Some(false)
                 && settings.sources.values().all(|s| s.volume <= 100),
-            "invalid saved audio approval"
+            "invalid saved audio arrangement"
         );
         settings.reconcile(&net.paired_peers());
         Ok(settings)
@@ -199,7 +217,7 @@ impl Settings {
 
     fn save(&self, net: &Net) -> Result<()> {
         let path = net.store().dir().join(FILE);
-        if self.remember {
+        if self.selected.is_some() || !self.revisions.is_empty() {
             let data = serde_json::to_vec_pretty(&Saved {
                 owner: net.id().to_string(),
                 settings: self.clone(),
@@ -235,6 +253,8 @@ pub(super) struct Report {
 #[derive(Default)]
 struct Model {
     settings: Settings,
+    // Worker reports replace meter values, not setup or persistence errors.
+    problem: Option<String>,
     devices: Vec<Output>,
     report: Report,
     sharing: bool,
@@ -245,6 +265,8 @@ struct Model {
 pub(crate) struct Panel {
     net: Net,
     model: Mutex<Model>,
+    settings: watch::Sender<Settings>,
+    runtime: tokio::runtime::Handle,
     state: watch::Sender<State>,
     pub(super) selection: watch::Sender<Selection>,
 }
@@ -256,11 +278,13 @@ impl Panel {
             Ok(settings) => model.settings = settings,
             Err(e) => {
                 tracing::warn!("ignored saved audio settings: {e:#}");
-                model.report.error =
+                model.problem =
                     Some("Saved audio settings could not be loaded. Audio is off.".into());
             }
         }
         let panel = Arc::new(Self {
+            settings: watch::Sender::default(),
+            runtime: tokio::runtime::Handle::current(),
             model: Mutex::new(model),
             net: net.clone(),
             state,
@@ -270,7 +294,7 @@ impl Panel {
         panel
     }
 
-    /// Refresh approvals even when the mixer is idle and there are no meter reports.
+    /// Refresh sources even when the mixer is idle and there are no meter reports.
     pub(crate) fn pairings_changed(&self) {
         self.publish(&mut self.model.lock().unwrap());
     }
@@ -291,9 +315,6 @@ impl Panel {
         model.worker = None;
         model.report = Report::default();
         model.sharing = false;
-        if !model.settings.remember {
-            model.settings = Settings::default();
-        }
         self.publish(&mut model);
     }
 
@@ -319,14 +340,14 @@ impl Panel {
             model.devices = devices;
         }
         let off = matches!(command, Command::Off);
+        let confirming = matches!(command, Command::Select { .. } | Command::Retry);
         match command {
-            Command::Refresh => {}
-            Command::Off => next = Settings::default(),
-            Command::Retry => model.retry = model.retry.wrapping_add(1),
-            Command::Remember { remember } => {
-                ensure!(next.selected.is_some(), "Select an output first");
-                next.remember = remember;
+            Command::Refresh => {
+                self.publish(&mut model);
+                return Ok(());
             }
+            Command::Off => next.clear(),
+            Command::Retry => model.retry = model.retry.wrapping_add(1),
             Command::Select { id } => {
                 if let Some(device) = id.strip_prefix(DEVICE) {
                     let output = model
@@ -335,22 +356,24 @@ impl Panel {
                         .find(|d| d.id == device)
                         .context("Speaker is no longer available")?;
                     if next.device().is_none() {
-                        next = Settings::default();
+                        next.clear();
+                        // Auto-select only on entry. A speaker switch must respect
+                        // an explicitly disabled or newly re-paired source.
+                        if let [peer] = peers.as_slice() {
+                            next.sources.insert(key(peer), Gain::default());
+                        }
                     } else if next.device() != Some(device) {
                         next.sources.remove(LOCAL);
                     }
+                    next.selected = Some(id);
                     next.device_name = output.name.clone();
                 } else {
                     ensure!(
                         peers.iter().any(|p| key(p) == id),
                         "Choose a paired computer"
                     );
-                    if next.selected.as_ref() != Some(&id) {
-                        next = Settings::default();
-                        next.sources.insert(LOCAL.into(), Gain::default());
-                    }
+                    next.mirror_to(&id);
                 }
-                next.selected = Some(id);
             }
             Command::Enable { id, enabled } => {
                 let device = next.device().context("Choose a local speaker first")?;
@@ -389,14 +412,21 @@ impl Panel {
                     .muted = muted;
             }
         }
-        if ((next != model.settings && (next.remember || model.settings.remember)) || off)
+        next.record_changes(&model.settings, &peers, confirming);
+        model.problem = None;
+        self.commit(&mut model, next, off)
+    }
+
+    fn commit(&self, model: &mut Model, next: Settings, off: bool) -> Result<()> {
+        if (next != model.settings || off)
             && let Err(e) = next.save(&self.net)
         {
-            // Stop immediately even if the disk refused to remove an
-            // old approval. Never enable a new route on a failed save.
-            model.settings = Settings::default();
-            model.report.error = Some("Audio stopped. Saved approvals may still apply on restart. Check storage and turn audio off again.".into());
-            self.publish(&mut model);
+            // Cancel even a failed edit and propagate Off to the paired
+            // computers. Keep the revisions so a stale choice cannot return.
+            model.settings = next;
+            model.settings.clear();
+            model.problem = Some("Audio stopped. Old settings may still apply on restart. Check storage and turn audio off again.".into());
+            self.publish(model);
             return Err(e.context("Could not save audio settings"));
         }
         if next.selected != model.settings.selected || off {
@@ -404,13 +434,20 @@ impl Panel {
             model.report.levels.clear();
         }
         model.settings = next;
-        self.publish(&mut model);
+        self.publish(model);
         Ok(())
     }
 
     fn publish(&self, model: &mut Model) {
         let peers = self.net.paired_peers();
         model.settings.reconcile(&peers);
+        self.settings.send_if_modified(|old| {
+            if old == &model.settings {
+                return false;
+            }
+            old.clone_from(&model.settings);
+            true
+        });
         let (state, desired) = model.snapshot(&self.net.config().name, &peers);
         let changed = self.selection.send_if_modified(|old| {
             if old.route == desired.route
@@ -442,7 +479,6 @@ impl Model {
         let settings = &self.settings;
         let mut state = State {
             selected: settings.selected.clone(),
-            remember: settings.remember,
             ..State::default()
         };
         let mut selection = Selection {
@@ -463,7 +499,7 @@ impl Model {
                 .outputs
                 .get(&peer.id)
                 .map(String::as_str)
-                .unwrap_or("Awaiting approval");
+                .unwrap_or("System output");
             state.outputs.push(Speaker {
                 id: key(peer),
                 name: format!("{} · {label}", peer.name),
@@ -508,7 +544,7 @@ impl Model {
             }
             if let Some(output) = output {
                 if sources.is_empty() {
-                    "Allow at least one paired computer to play here."
+                    "Choose which paired computers to hear here."
                 } else {
                     // Device names may contain control characters or exceed the
                     // wire bound. Never put a native ID on the connection.
@@ -537,7 +573,7 @@ impl Model {
                     } else if state.sources.iter().any(|s| s.active) {
                         "Playing on the selected output."
                     } else {
-                        "Choose this computer as the audio output on each approved source."
+                        "Waiting for connected sources…"
                     }
                 }
             } else {
@@ -565,9 +601,9 @@ impl Model {
                 if state.sources[0].active {
                     "Mirroring system audio. Playback stays audible here."
                 } else if self.report.outputs.contains_key(&peer.id) {
-                    "Connecting to the approved output…"
+                    "Connecting to the selected output…"
                 } else {
-                    "Waiting for the other computer to choose a speaker and allow this source."
+                    "Waiting for the other computer’s output…"
                 }
             }
         } else {
@@ -576,7 +612,10 @@ impl Model {
         state.status = if settings.selected.is_some() && !self.sharing {
             "Start sharing to use audio.".into()
         } else {
-            self.report.error.clone().unwrap_or_else(|| status.into())
+            self.problem
+                .clone()
+                .or_else(|| self.report.error.clone())
+                .unwrap_or_else(|| status.into())
         };
         (state, selection)
     }

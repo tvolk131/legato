@@ -1,5 +1,4 @@
-//! The output owner approves each contributor. The sender opts in by picking
-//! the other computer, and can stop sharing by choosing Off.
+//! Audio arrangements can be set up from either paired computer.
 
 use iced::widget::{Space, column, container, row};
 use iced::{Alignment, Length};
@@ -11,7 +10,10 @@ use iced_m3::{
 use legato_engine::audio::{Command, Source, Speaker};
 
 use super::{body, error, heading};
-use crate::{Message, audio::Panel};
+use crate::Message;
+use crate::audio::{Panel, local_output_heading};
+
+pub(super) const PAIRING_NOTICE: &str = "While sharing is on, paired computers can start listening to each other’s system audio, including calls.";
 
 pub fn page(panel: &Panel) -> Element<'_, Message> {
     let state = &panel.state;
@@ -68,26 +70,22 @@ pub fn page(panel: &Panel) -> Element<'_, Message> {
     if panel.switching() {
         return page.push(body("Changing audio output…")).into();
     }
+    page = page.push(body(
+        "Changes are saved automatically. Turning audio off clears this setup.",
+    ));
     if !on {
-        return page.push(body(
-            "Choose a speaker on this PC to hear approved computers, or mirror this PC’s system audio to a paired computer. Playback continues here.",
-        )).into();
+        return page
+            .push(body(
+                "Choose a speaker here to hear paired computers, or choose a paired computer to mirror this PC’s audio.",
+            ))
+            .into();
     }
-    let remember = |remember| Message::Audio(Command::Remember { remember });
-    page = page.push(
-        list_item("Remember this arrangement")
-            .supporting_text("Save these choices and reconnect automatically when Legato starts.")
-            .trailing(switch(state.remember).on_toggle(remember))
-            .on_press(remember(!state.remember)),
-    );
     let instructions = if remote {
-        "This PC’s system audio, including calls, also plays on the other computer once approved. Volume and mute affect only the mirrored sound."
+        "System audio, including calls, keeps playing on this PC. Volume and mute affect only the mirrored sound."
     } else if state.sources.iter().all(|s| s.local) {
-        "Pair a computer on the Devices page, then approve it here."
-    } else if !state.sources.iter().any(|s| !s.local && s.enabled) {
-        "Approve at least one computer below. On that computer, choose this PC as the audio output."
+        "Pair a computer on the Devices page to hear its audio here."
     } else {
-        "Only approved computers can play here. Each one must also choose this PC as its output."
+        "Choose which computers to hear. Their system audio, including calls, keeps playing there too."
     };
     page = page
         .push(typography(
@@ -183,14 +181,16 @@ fn output_name(speaker: &Speaker) -> String {
     }
 }
 
-/// Keep the consent text on each remote row, including in a scrolled picker.
+/// Keep the mirroring notice on each remote row, including in a scrolled picker.
 pub fn picker(panel: &Panel) -> Dialog<'_, Message> {
     let state = &panel.state;
     let off = state.selected.is_none();
     let mut content = column![
         typography("Audio output", TypeScale::HeadlineSmall),
+        body(PAIRING_NOTICE),
         panel.error.clone().map(error),
         list_item("Off")
+            .supporting_text("Stop sharing audio and clear this setup.")
             .leading(Symbol::new(IconName::VolumeOff).style(Style::Rounded))
             .selected(off)
             .on_press(if off {
@@ -201,17 +201,19 @@ pub fn picker(panel: &Panel) -> Dialog<'_, Message> {
     ]
     .spacing(8);
     for remote in [false, true] {
-        let title = if remote {
-            "Paired computers"
-        } else {
-            "This PC"
-        };
-        content = content.push(typography(title, TypeScale::TitleSmall));
         let mut outputs = state
             .outputs
             .iter()
             .filter(|s| s.remote == remote)
             .peekable();
+        let title = if remote {
+            "Paired computers"
+        } else if outputs.peek().is_some() {
+            local_output_heading(state)
+        } else {
+            "This PC"
+        };
+        content = content.push(typography(title, TypeScale::TitleSmall));
         if outputs.peek().is_none() {
             content = content.push(body(if remote {
                 "Pair a computer on the Devices page to see it here."
@@ -244,7 +246,7 @@ pub fn picker(panel: &Panel) -> Dialog<'_, Message> {
             }
             if remote {
                 item = item.supporting_text(
-                    "Choosing this device sends it your system audio, including calls. Playback continues on this PC.",
+                    "Mirror this PC’s audio, including calls, to the selected output there or the default if none is set. Playback continues here.",
                 );
             }
             content = content.push(item);

@@ -5,9 +5,12 @@
   "macOS" : "Version 26.6.2 (Build 25G83)",
   "macOSOverrides" : {
     "audio" : "Version 27.2.1 (Build 26B131)",
-    "audio-approval-dark" : "Version 27.2.1 (Build 26B131)",
     "audio-quick" : "Version 27.2.1 (Build 26B131)",
-    "diagnostics" : "Version 27.2.1 (Build 26B131)"
+    "audio-quick-off" : "Version 27.2.1 (Build 26B131)",
+    "audio-sources-dark" : "Version 27.2.1 (Build 26B131)",
+    "diagnostics" : "Version 27.2.1 (Build 26B131)",
+    "pairing-confirm" : "Version 27.2.1 (Build 26B131)",
+    "pairing-waiting-dark" : "Version 27.2.1 (Build 26B131)"
   },
   "pixelsPerPoint" : 2,
   "renderer" : "NSHostingView.cacheDisplay at a fixed 2x scale; unordered offscreen window"

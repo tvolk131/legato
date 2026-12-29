@@ -40,7 +40,7 @@ fn output_label(speaker: &Speaker) -> String {
         .replace(char::is_control, " ")
         .replace('&', "&&");
     let mut label = if speaker.remote {
-        format!("Mirror system audio (also plays here) to {name}")
+        format!("Mirror audio, including calls, to {name} (also plays here)")
     } else {
         name
     };
@@ -130,7 +130,12 @@ impl Tray {
                 menu.append(&MenuItem::with_id(id, name, enabled, None))
             }
         };
-        add("audio-off", "Off", true, state.selected.is_none())?;
+        add(
+            "audio-off",
+            "Off · Clear audio setup",
+            true,
+            state.selected.is_none(),
+        )?;
         for remote in [false, true] {
             let mut outputs = state
                 .outputs
@@ -143,7 +148,7 @@ impl Tray {
             menu.append(&PredefinedMenuItem::separator())?;
             if !remote {
                 menu.append(&MenuItem::new(
-                    "This PC · Approve sources in Audio settings",
+                    crate::audio::local_output_heading(state),
                     false,
                     None,
                 ))?;
@@ -185,7 +190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_mirroring_describes_the_consent_and_uses_opaque_ids() {
+    fn tray_mirroring_describes_playback_and_uses_opaque_ids() {
         let mut speaker = Speaker {
             name: "Work & home\tMac".into(),
             available: true,
@@ -194,7 +199,7 @@ mod tests {
         };
         assert_eq!(
             output_label(&speaker),
-            "Mirror system audio (also plays here) to Work && home Mac"
+            "Mirror audio, including calls, to Work && home Mac (also plays here)"
         );
         speaker.remote = false;
         speaker.available = false;

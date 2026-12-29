@@ -1057,7 +1057,8 @@ fn pairing_dialog(m: &Model) -> iced_m3::Dialog<'_, Message> {
         ),
         (_, Some(code)) => content
             .push(body(format!("Check that \"{name}\" shows the same code:")))
-            .push(typography(code, TypeScale::DisplayMedium)),
+            .push(typography(code, TypeScale::DisplayMedium))
+            .push(body(audio::PAIRING_NOTICE)),
     };
     if stage == PairingStage::Waiting {
         content = content.push(

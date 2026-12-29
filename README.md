@@ -24,18 +24,19 @@ Finder drag-out, custom cursor images, and Windows secure-desktop control are ou
 
 Caps Lock is shared across connected keyboards. You can switch keyboards
 between presses, even when the pointer stays on the same computer. Upgrade
-all computers together for protocol 17.
+all computers together for protocol 18.
 
 ## Share audio
 
-In **Audio** on the computer with the headphones or speakers, choose that
-output and allow the paired computers you want to hear. On each of those
-computers, choose the receiving computer in **Audio**. For example, choose
-your headphones on the Mac and allow your PC, then choose the Mac on Windows.
+To hear your PC through your MacBook, choose the MacBook speakers in
+**Audio** on the Mac. With one paired computer, that’s the whole setup.
+With several, pick the computers you want under **Sources**. You can also
+choose the Mac from the PC. Both apps save the arrangement automatically.
+Choose **Off** on either computer to stop that connection.
 
-**The original sound keeps playing locally.** Mirroring can include calls,
-notifications and browser audio. Each end must opt in. Use **Remember this
-arrangement** on both ends to reconnect across launches. See the
+**Only pair computers you trust.** While Sharing is on, a paired computer
+can start mirroring your system audio, including calls and notifications.
+Sound keeps playing at the source. Legato never opens the microphone. See the
 [audio guide](https://github.com/tvolk131/legato/blob/main/docs/audio.md)
 for mixing, permissions and recovery.
 

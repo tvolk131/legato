@@ -346,7 +346,7 @@ impl Engine {
     }
 
     /// CLI routes are run-scoped and isolated from the desktop arrangement.
-    /// Passing None never enables audio, including with saved app approvals.
+    /// Passing None never enables audio, even with a saved desktop arrangement.
     pub fn start_sharing_with_audio(self: &Arc<Self>, route: Option<audio::Route>) -> Result<()> {
         self.start_run(false, route)
     }

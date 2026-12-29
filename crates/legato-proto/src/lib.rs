@@ -19,7 +19,7 @@ mod control;
 pub mod features;
 
 /// Bumped on incompatible wire changes.
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 
 /// Includes disconnected origins retained for the lifetime of a shared lock.
 /// Even at 29 bytes per entry this fits comfortably in one control frame.
@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_17_control_frames() {
+    fn protocol_18_control_frames() {
         // Pin the header and Postcard field order independently of the codec.
         fn check([feature, version, kind]: [u8; 3], msg: Control, body: impl Serialize) {
             let mut frame = msg.encode(agreed()).unwrap();
@@ -711,7 +711,16 @@ mod tests {
 
         // Audio kinds 1 through 4 have frozen frames in audio.rs.
         let output = Control::Audio(audio::Signal::Output(Some("Mic".into())));
-        check([6, 2, 5], output, Some("Mic"));
+        check([6, 3, 5], output, Some("Mic"));
+        let choice = audio::Arrangement {
+            revision: std::num::NonZeroU64::new(4).unwrap(),
+            direction: audio::Direction::Receive,
+        };
+        check(
+            [6, 3, 6],
+            Control::Audio(audio::Signal::Arrangement(choice)),
+            (4u64, 2u8),
+        );
     }
 
     #[test]
@@ -755,14 +764,14 @@ mod tests {
     }
 
     #[test]
-    fn frozen_v13_greeting_and_v17_control_headers() {
+    fn frozen_v13_greeting_and_v18_control_headers() {
         // Protocol 13 Control::Hello with empty names and no displays, scale 1.
         let bytes = [0, 13, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 240, 63];
         let Greeting::Hello(mut old) = decode_frame(&bytes).unwrap();
         assert_eq!((old.protocol, old.os), (13, Os::Windows));
         old.protocol = PROTOCOL_VERSION;
         let frame = encode_frame(&Greeting::Hello(old));
-        assert_eq!(&frame[4..6], &[0, 17]);
+        assert_eq!(&frame[4..6], &[0, 18]);
         assert_eq!(&frame[6..], &bytes[2..]);
         assert_eq!(
             Control::Leave.encode(agreed()).unwrap(),

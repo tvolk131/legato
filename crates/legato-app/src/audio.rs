@@ -9,6 +9,17 @@ use tokio::sync::watch;
 
 use crate::{App, EngineRef, Message, blocking};
 
+/// Only the first choice of a local output should promise automatic setup.
+pub fn local_output_heading(state: &State) -> &'static str {
+    match state.outputs.iter().filter(|s| s.remote).count() {
+        0 => "This PC",
+        1 if state.selected.is_none() => {
+            "This PC · Play your paired computer’s audio automatically"
+        }
+        _ => "This PC · Choose sources in Audio settings",
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Panel {
     pub state: State,
@@ -68,8 +79,7 @@ impl Panel {
                 self.drag = None;
             }
             Command::Refresh => {}
-            // A delayed click on the previous arrangement must not grant
-            // approval or turn on automatic reconnection for its replacement.
+            // A delayed click on the previous mix must not edit its replacement.
             _ if self.switching() => return false,
             _ => {}
         }
@@ -233,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn serializes_selection_after_enumeration_and_discards_stale_approvals() {
+    fn serializes_selection_after_enumeration_and_discards_stale_mixer_edits() {
         let mut panel = Panel {
             picker_open: true,
             ..Default::default()
@@ -243,12 +253,19 @@ mod tests {
         assert!(!panel.enqueue(Command::Refresh));
         assert!(!panel.enqueue(select.clone()));
         assert!(!panel.picker_open);
-        assert!(!panel.enqueue(Command::Remember { remember: true }));
         assert!(!panel.enqueue(Command::Enable {
             id: "mac".into(),
             enabled: true
         }));
+        assert!(!panel.enqueue(Command::Mute {
+            id: "mac".into(),
+            muted: true
+        }));
         assert!(!panel.enqueue(Command::Off));
+        assert!(!panel.enqueue(Command::Volume {
+            id: "mac".into(),
+            volume: 32
+        }));
         assert_eq!(panel.pending, [Command::Refresh, select, Command::Off]);
     }
 }

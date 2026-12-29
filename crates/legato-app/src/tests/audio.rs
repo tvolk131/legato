@@ -45,14 +45,13 @@ fn receiver() -> Model {
                 ..Default::default()
             },
         ],
-        remember: false,
         status: "Playing audio from one computer".into(),
     };
     m
 }
 
 #[test]
-fn picker_shows_consent_before_selecting_and_disables_missing_outputs() {
+fn picker_explains_mirroring_before_selecting_and_disables_missing_outputs() {
     let mut m = receiver();
     let mut ui = simulator(crate::view::root(&m));
     ui.click("Change output…").unwrap();
@@ -65,8 +64,14 @@ fn picker_shows_consent_before_selecting_and_disables_missing_outputs() {
     m.audio.picker_open = true;
     let mut ui = sized_simulator((920.0, 640.0), crate::view::root(&m));
     snapshot(&mut ui, "audio-picker");
-    let notice = ui.find("Choosing this device sends it your system audio, including calls. Playback continues on this PC.").unwrap();
-    assert_eq!(notice.visible_bounds(), Some(notice.bounds()));
+    for text in [
+        "While sharing is on, paired computers can start listening to each other’s system audio, including calls.",
+        "Mirror this PC’s audio, including calls, to the selected output there or the default if none is set. Playback continues here.",
+        "Stop sharing audio and clear this setup.",
+    ] {
+        let notice = ui.find(text).unwrap();
+        assert_eq!(notice.visible_bounds(), Some(notice.bounds()));
+    }
     ui.click("HDMI monitor · STUDIO-PC (unavailable)").unwrap();
     ui.click("Tommy's MacBook Pro · MacBook Pro Speakers")
         .unwrap();
@@ -105,6 +110,10 @@ fn receiver_controls_use_source_ids_and_commit_volume_on_release() {
     let m = receiver();
     let mut ui = sized_simulator((920.0, 640.0), crate::view::root(&m));
     snapshot(&mut ui, "audio-mixer");
+    assert!(
+        ui.find("Changes are saved automatically. Turning audio off clears this setup.")
+            .is_ok()
+    );
     assert!(ui.find("78%").is_ok() && ui.find("Level").is_ok());
     let volume = ui.find("Volume").unwrap().bounds();
     let percentage = ui.find("78%").unwrap().bounds();
@@ -117,7 +126,6 @@ fn receiver_controls_use_source_ids_and_commit_volume_on_release() {
         "Mute",
         "Tommy's MacBook Pro",
         "Mirror this PC into the mix",
-        "Remember this arrangement",
         "Retry",
         "Turn off",
     ] {
@@ -157,42 +165,73 @@ fn receiver_controls_use_source_ids_and_commit_volume_on_release() {
                 id: "this".into(),
                 enabled: true
             },
-            Command::Remember { remember: true },
             Command::Retry,
             Command::Off,
         ]
     );
 }
 
-#[test]
-fn local_selection_waits_for_explicit_approval() {
-    let mut m = receiver();
+fn choose_local_output_from_off(receiver: &Model, heading: &str) {
+    let mut m = receiver.clone();
     m.audio.state.selected = None;
     m.audio.state.sources.clear();
+    m.audio.state.status = "Audio is off.".into();
     m.audio.picker_open = true;
     let mut ui = simulator(crate::view::root(&m));
+    assert!(ui.find(heading).is_ok());
     ui.click("Headphones · STUDIO-PC").unwrap();
     let messages = ui.into_messages().collect::<Vec<_>>();
     assert!(
         matches!(messages.as_slice(), [Message::Audio(Command::Select { id })] if id == "usb:headphones")
     );
-
-    let mut m = receiver();
-    m.audio.state.sources[0].enabled = false;
-    m.audio.state.sources[0].active = false;
-    m.audio.state.status = "Waiting for approval".into();
-    let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
-    assert!(ui.find("Approve at least one computer below. On that computer, choose this PC as the audio output.").is_ok());
-    assert!(ui.find("Volume").is_err());
-    ui.click("Tommy's MacBook Pro").unwrap();
-    assert!(ui.into_messages().any(|msg| matches!(msg, Message::Audio(Command::Enable { id, enabled: true }) if id == "source:mac")));
 }
 
 #[test]
-fn sender_can_mute_the_mirror_without_a_source_approval_switch() {
+fn first_local_output_selection_explains_that_the_only_peer_is_included() {
+    choose_local_output_from_off(
+        &receiver(),
+        "This PC · Play your paired computer’s audio automatically",
+    );
+}
+
+#[test]
+fn multiple_paired_computers_can_be_selected_individually() {
+    let mut m = receiver();
+    m.audio.state.outputs.push(Speaker {
+        id: "peer:laptop".into(),
+        name: "Laptop · Default output".into(),
+        available: true,
+        remote: true,
+    });
+    m.audio.state.sources.insert(
+        1,
+        Source {
+            id: "source:laptop".into(),
+            name: "Laptop".into(),
+            selectable: true,
+            volume: 100,
+            ..Default::default()
+        },
+    );
+    m.audio.state.sources[0].enabled = false;
+    m.audio.state.sources[0].active = false;
+    m.audio.state.sources[0].level = 0;
+    m.audio.state.status = "Choose a source.".into();
+    choose_local_output_from_off(&m, "This PC · Choose sources in Audio settings");
+
+    let mut ui = sized_simulator((640.0, 480.0), crate::view::root(&m));
+    assert!(ui.find("Volume").is_err());
+    ui.click("Tommy's MacBook Pro").unwrap();
+    let messages = ui.into_messages().collect::<Vec<_>>();
+    assert!(
+        matches!(messages.as_slice(), [Message::Audio(Command::Enable { id, enabled: true })] if id == "source:mac")
+    );
+}
+
+#[test]
+fn sender_can_mute_the_mirror_without_toggling_the_source() {
     let mut m = receiver();
     m.audio.state.selected = Some("peer:mac".into());
-    m.audio.state.remember = true;
     m.audio.state.status = "Connected".into();
     m.audio.state.sources = vec![Source {
         id: "this".into(),

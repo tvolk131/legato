@@ -33,6 +33,8 @@ pub struct Inbox {
     worker: OnceLock<thread::Thread>,
     // Coalesce output changes while a native permission dialog is open.
     output: Mutex<Option<Option<String>>>,
+    // Coalesce desktop edits independently of the latency-sensitive media worker.
+    arrangement: tokio::sync::watch::Sender<Option<audio::Arrangement>>,
 }
 
 impl Inbox {
@@ -44,10 +46,15 @@ impl Inbox {
             failed: AtomicBool::new(false),
             worker: OnceLock::new(),
             output: Mutex::default(),
+            arrangement: tokio::sync::watch::Sender::default(),
         }
     }
 
     pub(crate) fn signal(&self, signal: Signal) {
+        if let Signal::Arrangement(choice) = signal {
+            self.arrangement.send_replace(Some(choice));
+            return;
+        }
         if let Signal::Output(label) = signal {
             *self.output.lock().unwrap() = Some(label);
         } else if self.signals.push(signal).is_err() {
@@ -66,6 +73,10 @@ impl Inbox {
 
     pub fn take_output(&self) -> Option<Option<String>> {
         self.output.lock().unwrap().take()
+    }
+
+    pub fn arrangements(&self) -> tokio::sync::watch::Receiver<Option<audio::Arrangement>> {
+        self.arrangement.subscribe()
     }
 
     pub fn has_signal(&self) -> bool {

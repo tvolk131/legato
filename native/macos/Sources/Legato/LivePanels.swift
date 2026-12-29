@@ -24,12 +24,13 @@ struct AudioPanel: Decodable, Equatable {
     let selected: String?
     let outputs: [Speaker]
     let sources: [Source]
-    let remember: Bool
     let status: String
 
     var output: Speaker? { outputs.first { $0.id == selected } }
-    var needsApproval: Bool {
-        output?.remote == false && !sources.contains { !$0.local && $0.enabled }
+    var hasEnabledPeerSource: Bool { sources.contains { !$0.local && $0.enabled } }
+    var needsSourceSelection: Bool {
+        guard let output, output.available, !output.remote else { return false }
+        return !hasEnabledPeerSource && sources.contains { !$0.local && $0.selectable }
     }
 }
 

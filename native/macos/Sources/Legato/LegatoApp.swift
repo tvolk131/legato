@@ -111,20 +111,14 @@ struct QuickControls: View {
             }
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    OutputPicker(model: model)
-                    if model.audio?.needsApproval == true {
-                        Text("Open Manage Audio to approve a paired computer first.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 2)
+                OutputPicker(model: model)
+                    .padding(.horizontal, 2)
             }
             .scrollBounceBehavior(.basedOnSize)
             .frame(maxHeight: 320)
             .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Manage Audio…") {
+                Button(model.audio?.needsSourceSelection == true ? "Choose Sources…" : "Manage Audio…") {
                     dismiss()
                     model.page = .audio
                     model.showMainWindow()

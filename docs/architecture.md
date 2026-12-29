@@ -172,7 +172,7 @@ by endpoint identity using mDNS, DNS/pkarr, and iroh relays, with direct-path
 upgrades where possible. Traffic is end-to-end encrypted.
 
 The session ALPN is `legato/1` and pairing uses `legato/pair/1`. The core wire
-version is 17. Both peers must upgrade together from older versions. The first
+version is 18. Both peers must upgrade together from older versions. The first
 message keeps protocol 13's greeting layout so either side can report a
 mismatch before exchanging feature offers. Use the same application build on
 both machines for hardware validation.
@@ -278,8 +278,16 @@ physical-GPU performance still need hardware checks.
 
 ## Audio transport
 
-Audio v2 separates support for live controls from permission to capture or play.
-The output owner sends an approved source a bounded display name (feature 6,
+Desktop peers exchange the saved direction of their own link on connection and
+on changes. Audio v3 (feature 6, kind 6) carries a nonzero per-pair revision
+and Off, Send or Receive relative to the sender. Higher revisions win. At
+equal revisions, Off wins, then the lower endpoint ID breaks a disagreement.
+The apps retain Off across restarts. A peer cannot redirect an unrelated mix
+or select a native device ID. The receiver uses its chosen output or pins its
+current default on first use. CLI routes remain explicit and run-scoped.
+
+Arrangement updates coalesce separately from per-stream controls. The
+output owner sends each selected source a bounded display name (feature 6,
 kind 5). Sending an empty option withdraws the invitation. Only a source that
 has also selected this peer may offer a nonzero stream ID. The owner opens the
 chosen endpoint and accepts, then the source starts capture and confirms.
@@ -294,9 +302,9 @@ reserve 4 KiB of the 8 KiB QUIC datagram queue for input. Each connection has
 a separate 12-packet audio inbox, dropping oldest first. Control overflow
 fails the audio route. Audio never goes through the pointer event queue.
 
-The [audio route](audio.md) lasts one sharing run unless the user opts into
-saving it in the desktop app. Saved consent is bound to the local identity and
-the specific pairing of each peer. A dedicated thread owns the native handles, encoder, per-source players and output mix.
+Desktop apps automatically save the [audio arrangement](audio.md) against
+the local identity and exact pairings. A dedicated thread owns the native
+handles, encoder, per-source players and output mix.
 Device callbacks use preallocated, wait-free single-producer/single-consumer
 PCM queues and wake the worker. The output callback sets the mix clock.
 The worker drops stale capture blocks on overflow

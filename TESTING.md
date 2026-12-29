@@ -57,12 +57,12 @@ screens, cursor shapes, and failed persistence. They do not run a previous-relea
 matrix or an injectable loss/reorder transport. Pairing has one-at-a-time gating
 and timeouts, not an attempt-rate limiter.
 
-Protocol 17 tests include a frozen protocol 13 greeting, input v3 negotiation,
+Protocol 18 tests include a frozen protocol 13 greeting, input v3 negotiation,
 rejection of input v2, bounded control frames and a loopback peer offering
 only input, layout and an unknown extension. The peer can exchange input but
 cannot use file, clipboard or video streams.
 Run `cargo test --locked -p legato-proto -p legato-net`. For a manual
-upgrade check, connect a paired 0.4.0-alpha.2 device to a protocol 17 build, verify
+upgrade check, connect a paired 0.4.0-alpha.3 device to a protocol 18 build, verify
 the version mismatch, then upgrade the other device and reconnect without
 pairing again.
 
@@ -504,8 +504,10 @@ retention are listed there.
 The normal suite includes synthetic native callbacks, real Opus and paired
 iroh loopback sessions. Two simulated sources share one output. Stopping the
 first leaves the second audible, then simulated device loss stops capture
-without interrupting input. Desktop tests switch endpoints, check live levels,
-mute and reauthorize sources on the same connection. Persistence tests cover
+without interrupting input. Desktop tests set up both ends from either
+computer, switch speakers, mute sources and stop on the same connection.
+They also reconnect after a restart, turn audio off offline and check that a
+third computer cannot take over an existing mix. Persistence tests cover
 failed validation, replacement pairings and missing speakers. Other tests
 cover cancellation before startup and retired sessions. The focused command is
 `cargo test --locked -p legato-audio -p legato-engine -p legato-net -p legato-cli audio`.

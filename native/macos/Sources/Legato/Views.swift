@@ -249,7 +249,7 @@ struct PairingView: View {
     var model: AppModel
 
     var body: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
             if let pairing = model.state.pairing {
                 Text("Pair with \(pairing.name)?").font(.title2).bold().multilineTextAlignment(.center)
                 if pairing.stage == .connecting {
@@ -259,9 +259,15 @@ struct PairingView: View {
                         .font(.system(size: 40, weight: .medium, design: .monospaced))
                         .textSelection(.enabled)
                         .accessibilityLabel("Pairing code \(pairing.code.map(String.init).joined(separator: " "))")
-                    Text("Check that this code matches on both devices before accepting.")
+                    if pairing.stage == .confirm {
+                        VStack(spacing: 8) {
+                            Text("Check that both devices show the same code.")
+                            AudioSharingNotice()
+                        }
                         .multilineTextAlignment(.center)
-                    if pairing.stage == .waiting { ProgressView("Waiting for the other device…") }
+                    } else {
+                        ProgressView("Waiting for the other device…")
+                    }
                 }
                 HStack {
                     Button("Cancel", role: .cancel) { model.command("confirm_pair", ["accept": false]) }
@@ -273,6 +279,6 @@ struct PairingView: View {
                 }
             }
         }
-        .padding(28).frame(width: 420, height: 280)
+        .padding(28).frame(width: 420).frame(minHeight: 280)
     }
 }

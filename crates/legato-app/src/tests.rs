@@ -332,6 +332,10 @@ fn pairing_dialog_shows_the_code_and_confirms() {
     snapshot(&mut ui, "pairing");
     assert!(ui.find("\"Jane's Laptop\" wants to pair").is_ok());
     assert!(ui.find("042 917").is_ok());
+    let notice = ui
+        .find("While sharing is on, paired computers can start listening to each other’s system audio, including calls.")
+        .unwrap();
+    assert_eq!(notice.visible_bounds(), Some(notice.bounds()));
     ui.click("Codes match").unwrap();
     let messages: Vec<_> = ui.into_messages().collect();
     assert!(

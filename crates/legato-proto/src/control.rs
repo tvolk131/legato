@@ -83,6 +83,7 @@ control_kinds! {
         3 => Started,
         4 => Stop,
         5 => Output via output_label,
+        6 => Arrangement,
     }
 }
 
