@@ -14,8 +14,8 @@ import Testing
         model.menuVisible = true
         let loaded = AudioPanel(selected: nil, outputs: [
             .init(id: "mac", name: "MacBook Pro · MacBook Pro Speakers", remote: false, available: true),
-            .init(id: "pc", name: "Windows desktop · Awaiting approval", remote: true, available: true)
-        ], sources: [], remember: false, status: "Audio is off.")
+            .init(id: "pc", name: "Windows desktop · System output", remote: true, available: true)
+        ], sources: [], status: "Audio is off.")
         model.audio = loaded
         let height = NSHostingView(rootView: QuickControls(model: model)).fittingSize.height
         model.menuVisible = false
@@ -27,7 +27,7 @@ import Testing
         await model.shutdown()
     }
 
-    @Test func testPickerVisibilityAndConsent() async throws {
+    @Test func testPickerVisibilityAndOutputSelection() async throws {
         let sent = Mutex<[String]>([])
         let model = AppModel(bridge: Bridge { json in
             #expect(!Thread.isMainThread)
@@ -42,14 +42,16 @@ import Testing
         let id = "peer: \"Office PC\""
         model.audio = AudioPanel(selected: nil, outputs: [
             .init(id: id, name: "Office PC · Speakers", remote: true, available: true),
+            .init(id: "mac", name: "MacBook Pro · Speakers", remote: false, available: true),
             .init(id: "gone", name: "Headphones", remote: false, available: false)
-        ], sources: [], remember: false, status: "")
+        ], sources: [], status: "")
         model.mainVisible = false
         #expect(model.audio != nil)
         model.selectOutput("gone")
         model.selectOutput("unknown")
+        model.selectOutput("mac")
         model.selectOutput(id)
-        model.selectOutput(nil) // Revoke before the watch acknowledges the selection.
+        model.selectOutput(nil) // Clear the route before the watch acknowledges the selection.
         model.menuVisible = false
         #expect(model.audio?.outputs.first?.id == id)
         await model.shutdown()
@@ -60,6 +62,7 @@ import Testing
         }
         #expect(commands == [
             ["action": "refresh"], ["action": "refresh"],
+            ["action": "select", "id": "mac"],
             ["action": "select", "id": id], ["action": "off"]
         ])
         #expect(model.audioError == nil)

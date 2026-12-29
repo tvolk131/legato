@@ -1,10 +1,11 @@
-//! Reconcile app selections and peer approvals while leaving the input
+//! Reconcile shared audio arrangements while leaving the input
 //! session alone. Native handles never leave this thread.
 use super::*;
 use panel::{Report, Selection};
 
 struct Peer {
     session: Arc<Session>,
+    coordination: Option<tokio::task::JoinHandle<()>>,
     output: Option<String>,
     advertised: bool,
     offered: bool,
@@ -20,6 +21,9 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        if let Some(task) = &self.coordination {
+            task.abort();
+        }
         if self.advertised && !self.session.is_closed() {
             self.advertise(None);
         }
@@ -79,7 +83,7 @@ pub(super) fn run<B: AudioBackend + 'static>(
                     .is_some_and(|route| route.allows(session.peer))
                 {
                     let _ = status.send(Status::Problem(format!(
-                        "Audio unavailable with {}. Enable audio on both computers.",
+                        "Audio unavailable with {}. Check the other computer’s version and sharing mode.",
                         session.remote.name
                     )));
                 }
@@ -89,6 +93,9 @@ pub(super) fn run<B: AudioBackend + 'static>(
             peers.insert(
                 session.peer,
                 Peer {
+                    coordination: panel
+                        .as_ref()
+                        .and_then(|p| p.coordinate::<B>(session.clone(), status.clone())),
                     session,
                     output: None,
                     advertised: false,
@@ -140,12 +147,12 @@ pub(super) fn run<B: AudioBackend + 'static>(
                     }
                 }
                 // An offer can arrive between has_signal and the end of
-                // this iteration. Never drain an approved receiver's inbox.
+                // this iteration. Never drain a selected receiver's inbox.
                 if receive || r.links.contains_key(&id) {
                     continue;
                 }
             }
-            // Signals from before local approval cannot activate a future route.
+            // Signals from before selection cannot activate a future route.
             for _ in 0..8 {
                 if !matches!(peer.session.audio().unwrap().next_signal(), Ok(Some(_))) {
                     break;

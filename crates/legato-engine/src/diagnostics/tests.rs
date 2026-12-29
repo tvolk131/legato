@@ -146,7 +146,6 @@ fn report_uses_explicit_measurements_and_a_fresh_file_for_each_save() {
                 ..Default::default()
             },
         ],
-        ..Default::default()
     };
     let mut row = sample();
     row.audio = Audio::active(&state);

@@ -7,7 +7,8 @@ device UID. It never changes the default or substitutes another output.
 
 ## Permission and behavior
 
-Open capture only on explicit user action. A private Core Audio process tap
+The desktop apps can start or resume a route chosen on either paired computer.
+The CLI requires an explicit audio option. A private Core Audio process tap
 captures a stereo mix of other apps, excluding the current Legato process. The
 private aggregate contains only that tap. It never opens the microphone or a
 screen capture stream. Mirror leaves the original audio playing. Redirect uses

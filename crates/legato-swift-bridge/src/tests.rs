@@ -290,7 +290,6 @@ fn panel_fixtures_match_the_swift_contract() {
                 ..Default::default()
             },
         ],
-        remember: true,
         status: "Playing audio from Windows PC.".into(),
     };
     contract_fixture("audio", &audio);
@@ -352,7 +351,6 @@ fn panel_commands_forward_opaque_ids_and_reject_bad_values() {
         json!({"action":"enable","id":id,"enabled":true}),
         json!({"action":"volume","id":id,"volume":75}),
         json!({"action":"mute","id":id,"muted":true}),
-        json!({"action":"remember","remember":true}),
     ] {
         parse(command).unwrap();
     }

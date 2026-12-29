@@ -1,7 +1,8 @@
-//! Audio v2 carries one 10 ms, 48 kHz stereo Opus frame per QUIC datagram.
+//! Audio v3 carries one 10 ms, 48 kHz stereo Opus frame per QUIC datagram.
 //! Stream IDs are scoped to one authenticated connection. Output device IDs
 //! and gain settings stay on the receiving machine.
 
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
 pub const MAX_LABEL_BYTES: usize = 192;
@@ -9,11 +10,27 @@ pub const TAG: u8 = 0xa1;
 pub const MAX_PACKET_BYTES: usize = 1000;
 pub const HEADER_LEN: usize = 1 + 8 + 4;
 
+/// The saved direction for this pair, from the message sender's perspective.
+/// A peer can only configure its own link. Device IDs and gains stay local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    Off,
+    Send,
+    Receive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrangement {
+    pub revision: NonZeroU64,
+    pub direction: Direction,
+}
+
 /// Reliable signaling. A source cannot open capture until the output owner
 /// accepts its offer. Either party can stop the stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
-    /// Only to approved sources. None withdraws approval. A fresh Some
+    Arrangement(Arrangement),
+    /// Only to selected sources. None withdraws the output. A fresh Some
     /// allows a new offer, including after a change of output.
     Output(Option<String>),
     Offer(NonZeroU64),
@@ -92,7 +109,7 @@ mod tests {
     }
 
     #[test]
-    fn output_approval_is_bounded_and_requires_audio_v2() {
+    fn output_is_bounded_and_arrangements_require_audio_v3() {
         let agreed =
             Negotiated::negotiate(&postcard::to_stdvec(&features::offer(true)).unwrap()).unwrap();
         let mut old = features::offer(true);
@@ -100,9 +117,22 @@ mod tests {
             .iter_mut()
             .find(|v| v.feature == features::AUDIO)
             .unwrap();
-        v.min = 1;
-        v.max = 1;
+        v.min = 2;
+        v.max = 2;
         let legacy = Negotiated::negotiate(&postcard::to_stdvec(&old).unwrap()).unwrap();
+        for direction in [Direction::Off, Direction::Send, Direction::Receive] {
+            let msg = Control::Audio(Signal::Arrangement(Arrangement {
+                revision: NonZeroU64::new(7).unwrap(),
+                direction,
+            }));
+            let frame = msg.encode(agreed).unwrap();
+            assert_eq!(
+                Control::decode(&frame[4..], agreed).unwrap(),
+                Some(msg.clone())
+            );
+            assert_eq!(Control::decode(&frame[4..], legacy).unwrap(), None);
+            assert!(msg.encode(legacy).is_err());
+        }
         for value in [
             None,
             Some("Studio".into()),
@@ -122,7 +152,7 @@ mod tests {
             "Bad\nname".into(),
             "x".repeat(MAX_LABEL_BYTES + 1),
         ] {
-            let mut frame = vec![6, 0, 2, 0, 5, 0];
+            let mut frame = vec![6, 0, 3, 0, 5, 0];
             frame.extend(postcard::to_stdvec(&Some(&value)).unwrap());
             assert!(Control::decode(&frame, agreed).is_err());
             assert!(
@@ -154,7 +184,7 @@ mod tests {
             let msg = Control::Audio(signal);
             assert!(msg.encode(local_only).is_err());
             let mut frame = msg.encode(both).unwrap();
-            assert_eq!(&frame[4..], &[6, 0, 2, 0, kind as u8 + 1, 0, 17]);
+            assert_eq!(&frame[4..], &[6, 0, 3, 0, kind as u8 + 1, 0, 17]);
             assert_eq!(Control::decode(&frame[4..], remote_only).unwrap(), None);
             assert_eq!(Control::decode(&frame[4..], both).unwrap(), Some(msg));
             frame[10] = 0;
