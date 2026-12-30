@@ -258,6 +258,7 @@ fn panel_fixtures_match_the_swift_contract() {
     let audio = audio::State {
         selected: Some("uid:USB 1".into()),
         outputs: vec![
+            speaker("mac-default", "Follow Mac output · Speakers", false, true),
             speaker("uid:USB 1", "MacBook Pro · Studio Headphones", false, true),
             speaker("uid:builtin", "MacBook Pro · Speakers", false, true),
             speaker("peer:pc", "Windows PC · Desktop Speakers", true, true),

@@ -284,7 +284,11 @@ and Off, Send or Receive relative to the sender. Higher revisions win. At
 equal revisions, Off wins, then the lower endpoint ID breaks a disagreement.
 The apps retain Off across restarts. A peer cannot redirect an unrelated mix
 or select a native device ID. The receiver uses its chosen output or pins its
-current default on first use. CLI routes remain explicit and run-scoped.
+current default on first use. The Mac app also offers **Follow Mac output**.
+It listens for Core Audio default-output and device-list changes while the
+app is running. The engine resolves the current supported default to a
+physical UID on each refresh. The saved choice, gains and pairing revisions
+stay unchanged across switches. CLI routes remain explicit and run-scoped.
 
 Arrangement updates coalesce separately from per-stream controls. The
 output owner sends each selected source a bounded display name (feature 6,

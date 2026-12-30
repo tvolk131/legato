@@ -262,6 +262,8 @@ nonisolated func diagnosticsChanged() {
         didSet { if menuVisible != oldValue { updatePanels(openingAudio: menuVisible) } }
     }
     @ObservationIgnored private var watchingAudio = false
+    @ObservationIgnored private var outputObserver: MacOutputObserver?
+    @ObservationIgnored private var pendingOutputRefresh: Task<Void, Never>?
     @ObservationIgnored private var watchingDiagnostics = false
     @ObservationIgnored private var lastCommand: Task<Void, Never>?
     var loginEnabled = false
@@ -305,6 +307,7 @@ nonisolated func diagnosticsChanged() {
         let readyChanged = next.ready != state.ready
         state = next
         if readyChanged {
+            outputObserver = next.ready ? MacOutputObserver { [weak self] in self?.outputsChanged() } : nil
             updatePanels()
             // Warm the menu once at startup, even when launched hidden.
             if next.ready && !watchingAudio { audioCommand("refresh") }
@@ -315,6 +318,17 @@ nonisolated func diagnosticsChanged() {
         if incoming {
             discovering = false
             showMainWindow()
+        }
+    }
+
+    // Bluetooth connections can change the device list and default in a
+    // burst. Wait for them to settle, then enumerate on the bridge actor.
+    func outputsChanged() {
+        pendingOutputRefresh?.cancel()
+        pendingOutputRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled, let self, state.ready, !stopped else { return }
+            audioCommand("refresh")
         }
     }
 
@@ -455,6 +469,8 @@ nonisolated func diagnosticsChanged() {
     /// Stops sharing and networking so input is back to normal before quitting.
     func shutdown() async {
         stopped = true
+        outputObserver = nil
+        pendingOutputRefresh?.cancel()
         guard !fixture else { return }
         Self.observed = nil
         watchingAudio = false

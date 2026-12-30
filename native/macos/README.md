@@ -56,7 +56,9 @@ The display viewer and display options are Windows-only.
 
 ## Audio and diagnostics
 
-Choose the Mac’s speakers or headphones in Audio or from the menu bar.
+Choose **Follow Mac output** in Audio or from the menu bar to follow the
+sound output selected in Control Center. Audio can return to speakers when
+headphones disconnect. Choose a device by name to keep it pinned.
 If you have one paired computer, you’ll hear it automatically. If you have
 several, choose which computers to hear under **Sources**. Enable the Mac’s
 own source only if its apps play elsewhere, or you’ll hear a second copy.

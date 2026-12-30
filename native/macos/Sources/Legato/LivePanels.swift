@@ -1,5 +1,34 @@
 import AppKit
+import CoreAudio
 import SwiftUI
+
+/// Listen even when both pickers are closed. Core Audio retains the block
+/// until we remove it with the same queue and address.
+@MainActor final class MacOutputObserver {
+    private let system = AudioObjectID(kAudioObjectSystemObject)
+    private let listener: AudioObjectPropertyListenerBlock
+    private var registered: [AudioObjectPropertyAddress] = []
+
+    init(changed: @escaping @MainActor @Sendable () -> Void) {
+        listener = { _, _ in Task { @MainActor in changed() } }
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
+            var address = AudioObjectPropertyAddress(mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            let status = AudioObjectAddPropertyListenerBlock(system, &address, .main, listener)
+            if status == noErr {
+                registered.append(address)
+            } else {
+                NSLog("Legato: could not observe audio property \(selector) (OSStatus \(status))")
+            }
+        }
+    }
+
+    isolated deinit {
+        for var address in registered {
+            AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
+        }
+    }
+}
 
 struct AudioPanel: Decodable, Equatable {
     struct Speaker: Decodable, Identifiable, Equatable {

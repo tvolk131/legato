@@ -27,6 +27,28 @@ import Testing
         await model.shutdown()
     }
 
+    @Test func testOutputChangesRefreshOnceWithBothPickersClosed() async throws {
+        let sent = Mutex<[String]>([])
+        let model = AppModel(bridge: Bridge { json in
+            #expect(!Thread.isMainThread)
+            sent.withLock { $0.append(json) }
+            return Data(#"{"ok":true}"#.utf8)
+        })
+        model.state.ready = true
+        model.outputsChanged()
+        model.outputsChanged()
+        for _ in 0..<100 {
+            if sent.withLock({ !$0.isEmpty }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        model.outputsChanged() // Shutdown should cancel this last notification.
+        await model.shutdown()
+        let commands = try sent.withLock { $0 }.map {
+            try JSONDecoder().decode(AudioRequest.self, from: Data($0.utf8)).command
+        }
+        #expect(commands == [["action": "refresh"]])
+    }
+
     @Test func testPickerVisibilityAndOutputSelection() async throws {
         let sent = Mutex<[String]>([])
         let model = AppModel(bridge: Bridge { json in
