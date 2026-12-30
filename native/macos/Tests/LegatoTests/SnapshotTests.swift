@@ -44,6 +44,8 @@ import Testing
     @Test func testAudioPanels() throws {
         let model = fixture()
         let audio = try panelFixture("audio", AudioPanel.self)
+        let follow = try #require(audio.outputs.first)
+        #expect(follow.name == "Follow Mac output · Speakers" && follow.available && !follow.remote)
         #expect(audio.output?.name == "MacBook Pro · Studio Headphones")
         #expect(audio.outputs.last?.available == false)
         #expect(audio.sources.first?.level == 48)
@@ -66,7 +68,7 @@ import Testing
                                        enabled: true, volume: 65, muted: true, level: 0, active: true)
         let longOutput = AudioPanel.Speaker(id: "peer:pc", name: "Windows PC · Studio monitors (High Definition Audio)",
                                             remote: true, available: true)
-        let remote = AudioPanel(selected: longOutput.id, outputs: [audio.outputs[0], longOutput, audio.outputs[3]],
+        let remote = AudioPanel(selected: longOutput.id, outputs: [follow, audio.outputs[1], longOutput, audio.outputs[4]],
                                 sources: [sender], status: "Mirroring to Windows PC.")
         #expect(!remote.needsSourceSelection && remote.output?.remote == true)
         model.audio = remote
@@ -74,7 +76,7 @@ import Testing
 
         model.state.paired.removeLast()
         model.audio = AudioPanel(selected: nil, outputs: [
-            audio.outputs[0],
+            follow, audio.outputs[2],
             .init(id: "peer:pc", name: "Windows PC · System output", remote: true, available: true)
         ], sources: [], status: "Audio is off.")
         try assertSnapshot("audio-quick-off", view: QuickControls(model: model), size: CGSize(width: 350, height: 380))

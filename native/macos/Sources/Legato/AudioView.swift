@@ -17,9 +17,11 @@ struct AudioView: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         OutputPicker(model: model)
-                        if model.audio != nil {
+                        if let panel = model.audio {
                             Divider()
-                            Text("“Mirror to” sends this Mac’s audio to the other computer’s selected output, or its default if none is selected. Legato saves changes automatically.")
+                            Text(panel.output?.remote == true
+                                ? "“Mirror to” sends this Mac’s audio to the other computer’s selected output, or its default if none is selected. Legato saves changes automatically."
+                                : "“Follow Mac output” switches with macOS, including back to speakers when headphones disconnect. Choose a named device to stay on it. Legato saves changes automatically.")
                                 .font(.callout).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }

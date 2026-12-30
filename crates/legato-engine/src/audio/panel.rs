@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result, ensure};
-use legato_net::{EndpointId, Net, PairedPeer};
+use legato_net::{EndpointId, Net, NetConfig, PairedPeer};
+use legato_proto::Os;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -66,7 +67,7 @@ pub struct Stats {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    /// Enumerate outputs when opening the picker and on manual refresh.
+    /// Enumerate outputs on a system change or when refreshing the picker.
     Refresh,
     Off,
     Select {
@@ -95,14 +96,41 @@ impl crate::Engine {
     pub fn audio_command(&self, command: Command) -> Result<()> {
         let devices = matches!(command, Command::Refresh | Command::Retry)
             .then(super::outputs)
-            .transpose()?;
+            .transpose()
+            .inspect_err(|_| self.audio.invalidate_default())?;
         self.audio.edit(command, devices)
     }
 }
 
 const LOCAL: &str = "local";
 const DEVICE: &str = "device:";
+const FOLLOW_MAC: &str = "mac-default";
 const FILE: &str = "audio.json";
+
+/// The choice is persistent. Only the resolved physical UID goes to playback.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalOutput<'a> {
+    Pinned(&'a str),
+    FollowMac,
+}
+
+impl<'a> LocalOutput<'a> {
+    fn parse(id: &'a str) -> Option<Self> {
+        if id == FOLLOW_MAC {
+            return Some(Self::FollowMac);
+        }
+        id.strip_prefix(DEVICE)
+            .filter(|id| !id.is_empty())
+            .map(Self::Pinned)
+    }
+
+    fn resolve(self, devices: &[Output]) -> Option<&Output> {
+        devices.iter().find(|d| match self {
+            Self::Pinned(uid) => d.id == uid,
+            Self::FollowMac => d.is_default,
+        })
+    }
+}
 
 // Include the pairing instance even in UI IDs. A stale menu item must not
 // grant consent to a replacement pairing with the same name or public key.
@@ -163,8 +191,8 @@ struct Saved {
 }
 
 impl Settings {
-    fn device(&self) -> Option<&str> {
-        self.selected.as_deref()?.strip_prefix(DEVICE)
+    fn device(&self) -> Option<LocalOutput<'_>> {
+        LocalOutput::parse(self.selected.as_deref()?)
     }
 
     fn clear(&mut self) {
@@ -185,7 +213,7 @@ impl Settings {
         let known = |id: &str| peers.iter().any(|p| key(p) == id);
         self.revisions.retain(|k, _| known(k));
         match &self.selected {
-            Some(_) if self.device().is_some_and(|d| !d.is_empty()) => {
+            Some(_) if self.device().is_some() => {
                 self.sources.retain(|k, _| k == LOCAL || known(k));
             }
             Some(id) if known(id) && self.sources.contains_key(LOCAL) => {
@@ -212,6 +240,10 @@ impl Settings {
             "invalid saved audio arrangement"
         );
         settings.reconcile(&net.paired_peers());
+        ensure!(
+            settings.device() != Some(LocalOutput::FollowMac) || net.config().os == Os::MacOs,
+            "following the Mac output requires macOS"
+        );
         Ok(settings)
     }
 
@@ -305,7 +337,10 @@ impl Panel {
         model.worker = Some(worker);
         match devices {
             Ok(devices) => model.devices = devices,
-            Err(e) => model.report.error = Some(format!("Could not list speakers. {e:#}")),
+            Err(e) => {
+                model.devices.clear();
+                model.report.error = Some(format!("Could not list speakers. {e:#}"));
+            }
         }
         self.publish(&mut model);
     }
@@ -331,6 +366,16 @@ impl Panel {
         true
     }
 
+    // A failed Core Audio query must not leave a previously selected speaker
+    // playing after macOS has changed its default.
+    fn invalidate_default(&self) {
+        let mut model = self.model.lock().unwrap();
+        if model.settings.device() == Some(LocalOutput::FollowMac) {
+            model.devices.clear();
+            self.publish(&mut model);
+        }
+    }
+
     pub(super) fn edit(&self, command: Command, devices: Option<Vec<Output>>) -> Result<()> {
         let mut model = self.model.lock().unwrap();
         let peers = self.net.paired_peers();
@@ -349,11 +394,13 @@ impl Panel {
             Command::Off => next.clear(),
             Command::Retry => model.retry = model.retry.wrapping_add(1),
             Command::Select { id } => {
-                if let Some(device) = id.strip_prefix(DEVICE) {
-                    let output = model
-                        .devices
-                        .iter()
-                        .find(|d| d.id == device)
+                if let Some(device) = LocalOutput::parse(&id) {
+                    ensure!(
+                        device != LocalOutput::FollowMac || self.net.config().os == Os::MacOs,
+                        "following the Mac output requires macOS"
+                    );
+                    let output = device
+                        .resolve(&model.devices)
                         .context("Speaker is no longer available")?;
                     if next.device().is_none() {
                         next.clear();
@@ -365,8 +412,11 @@ impl Panel {
                     } else if next.device() != Some(device) {
                         next.sources.remove(LOCAL);
                     }
+                    next.device_name = match device {
+                        LocalOutput::Pinned(_) => output.name.clone(),
+                        LocalOutput::FollowMac => String::new(),
+                    };
                     next.selected = Some(id);
-                    next.device_name = output.name.clone();
                 } else {
                     ensure!(
                         peers.iter().any(|p| key(p) == id),
@@ -380,10 +430,9 @@ impl Panel {
                 if id == LOCAL {
                     ensure!(
                         !enabled
-                            || model
-                                .devices
-                                .iter()
-                                .any(|d| d.id == device && !d.is_default),
+                            || device
+                                .resolve(&model.devices)
+                                .is_some_and(|d| !d.is_default),
                         "Local apps already play on the default output"
                     );
                 } else {
@@ -448,7 +497,7 @@ impl Panel {
             old.clone_from(&model.settings);
             true
         });
-        let (state, desired) = model.snapshot(&self.net.config().name, &peers);
+        let (state, desired) = model.snapshot(self.net.config(), &peers);
         let changed = self.selection.send_if_modified(|old| {
             if old.route == desired.route
                 && old.label == desired.label
@@ -475,7 +524,8 @@ impl Panel {
 }
 
 impl Model {
-    fn snapshot(&self, name: &str, peers: &[PairedPeer]) -> (State, Selection) {
+    fn snapshot(&self, config: &NetConfig, peers: &[PairedPeer]) -> (State, Selection) {
+        let name = config.name.as_str();
         let settings = &self.settings;
         let mut state = State {
             selected: settings.selected.clone(),
@@ -485,6 +535,18 @@ impl Model {
             retry: self.retry,
             ..Selection::default()
         };
+        if config.os == Os::MacOs {
+            let output = LocalOutput::FollowMac.resolve(&self.devices);
+            state.outputs.push(Speaker {
+                id: FOLLOW_MAC.into(),
+                name: output.map_or_else(
+                    || "Follow Mac output".into(),
+                    |d| format!("Follow Mac output · {}", d.name),
+                ),
+                remote: false,
+                available: output.is_some(),
+            });
+        }
         for device in &self.devices {
             state.outputs.push(Speaker {
                 id: format!("{DEVICE}{}", device.id),
@@ -529,7 +591,7 @@ impl Model {
             }
         };
         let status = if let Some(device) = settings.device() {
-            let output = self.devices.iter().find(|d| d.id == device);
+            let output = device.resolve(&self.devices);
             let monitor = output.is_some_and(|d| !d.is_default);
             let mut sources = HashMap::new();
             for peer in peers {
@@ -560,7 +622,7 @@ impl Model {
                         selection.label = "Selected output".into();
                     }
                     selection.route = Some(Route::Output {
-                        id: device.into(),
+                        id: output.id.clone(),
                         sources,
                         local_gain: settings
                             .sources
@@ -576,7 +638,7 @@ impl Model {
                         "Waiting for connected sources…"
                     }
                 }
-            } else {
+            } else if let LocalOutput::Pinned(device) = device {
                 state.outputs.insert(
                     0,
                     Speaker {
@@ -587,6 +649,8 @@ impl Model {
                     },
                 );
                 "Output unavailable. Reconnect it and retry, or select another speaker."
+            } else {
+                "Waiting for a supported Mac output. Choose speakers or headphones in System Settings."
             }
         } else if let Some(peer) = peers
             .iter()

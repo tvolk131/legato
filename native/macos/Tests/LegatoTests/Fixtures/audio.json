@@ -2,6 +2,12 @@
   "selected": "uid:USB 1",
   "outputs": [
     {
+      "id": "mac-default",
+      "name": "Follow Mac output · Speakers",
+      "remote": false,
+      "available": true
+    },
+    {
       "id": "uid:USB 1",
       "name": "MacBook Pro · Studio Headphones",
       "remote": false,

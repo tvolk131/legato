@@ -604,10 +604,10 @@ async fn either_desktop_can_route_switch_mute_and_stop_on_one_input_session() ->
         Worker::launch::<Synthetic>(panel::Selection::default(), Some(mac.clone()), status)?;
     source.connected(&p.outgoing);
     output.connected(&p.incoming);
-    until(|| mac_state.borrow().outputs.len() == 3 && pc_state.borrow().outputs.len() == 3).await?;
+    until(|| mac_state.borrow().outputs.len() == 4 && pc_state.borrow().outputs.len() == 3).await?;
     let destination = pc_state.borrow().outputs[2].id.clone();
     assert_eq!(CAPTURING.load(Ordering::Acquire), 0);
-    let first = mac_state.borrow().outputs[0].id.clone();
+    let first = mac_state.borrow().outputs[1].id.clone();
     mac.edit(Command::Select { id: first }, None)?;
     let input = mac_state.borrow().sources[0].id.clone();
     // Just choosing the speaker on the Mac starts the PC.
@@ -648,7 +648,7 @@ async fn either_desktop_can_route_switch_mute_and_stop_on_one_input_session() ->
     until(|| mac_state.borrow().sources[0].level > 0).await?;
     assert_eq!(mac_state.borrow().sources[0].volume, 33);
     assert_eq!(OUTPUT_OPENS.load(Ordering::Acquire), 1);
-    let second = mac_state.borrow().outputs[1].id.clone();
+    let second = mac_state.borrow().outputs[2].id.clone();
     mac.edit(Command::Select { id: second }, None)?;
     until(|| {
         OUTPUT_OPENS.load(Ordering::Acquire) == 2
@@ -760,6 +760,99 @@ async fn either_desktop_can_route_switch_mute_and_stop_on_one_input_session() ->
 }
 
 #[tokio::test]
+async fn follow_mac_output_tracks_the_default_without_changing_the_saved_mix() -> Result<()> {
+    let _devices = DEVICES.lock().await;
+    reset_devices();
+    let (_dir, sink, [p]) = network().await?;
+    let (status, _) = tokio::sync::mpsc::unbounded_channel();
+    let pc_state = tokio::sync::watch::Sender::default();
+    let mac_state = tokio::sync::watch::Sender::default();
+    let pc = Panel::new(&p.source, pc_state.clone());
+    let mac = Panel::new(&sink, mac_state.clone());
+    let source = Worker::launch::<Synthetic>(Default::default(), Some(pc.clone()), status.clone())?;
+    let output = Worker::launch::<Synthetic>(Default::default(), Some(mac.clone()), status)?;
+    source.connected(&p.outgoing);
+    output.connected(&p.incoming);
+    until(|| mac_state.borrow().outputs[0].available && pc_state.borrow().outputs.len() == 3)
+        .await?;
+    let follow = mac_state.borrow().outputs[0].clone();
+    assert_eq!(follow.name, "Follow Mac output · Studio");
+    let select = Command::Select {
+        id: follow.id.clone(),
+    };
+    assert!(pc.edit(select.clone(), None).is_err());
+    mac.edit(select, None)?;
+    let input = mac_state.borrow().sources[0].id.clone();
+    mac.edit(
+        Command::Volume {
+            id: input,
+            volume: 47,
+        },
+        None,
+    )?;
+    let file = sink.store().dir().join("audio.json");
+    let saved = std::fs::read(&file)?;
+    let playing = |speaker: &str| {
+        pc_state.borrow().outputs[2].name.contains(speaker)
+            && mac_state.borrow().sources[0].level > 0
+    };
+    until(|| playing("Studio")).await?;
+
+    // Both devices remain connected. macOS changes which one is primary.
+    let mut headphones = Synthetic::outputs()?;
+    for d in &mut headphones {
+        d.is_default = d.id == "headset-uid";
+    }
+    mac.edit(Command::Refresh, Some(headphones.clone()))?;
+    until(|| playing("Headphones")).await?;
+    assert_eq!(
+        mac_state.borrow().outputs[0].name,
+        "Follow Mac output · Headphones"
+    );
+    assert_eq!(mac_state.borrow().sources.len(), 1); // No duplicate local mirror.
+    let stream = mac.selection.borrow().cancelled.clone();
+    mac.edit(Command::Refresh, Some(headphones.clone()))?;
+    assert!(!stream.load(Ordering::Acquire));
+
+    // No eligible default during the transition. Never pick the first device.
+    let mut missing = headphones.clone();
+    missing[0].is_default = false;
+    mac.edit(Command::Refresh, Some(missing))?;
+    until(|| CAPTURING.load(Ordering::Acquire) == 0).await?;
+    assert!(mac.selection.borrow().route.is_none());
+    assert!(!mac_state.borrow().outputs[0].available);
+    mac.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
+    until(|| playing("Studio")).await?;
+    assert_eq!(mac_state.borrow().sources[0].volume, 47);
+    assert_eq!(mac_state.borrow().selected.as_ref(), Some(&follow.id));
+    assert_eq!(std::fs::read(file)?, saved);
+    assert!(!p.incoming.is_closed() && !p.outgoing.is_closed());
+    source.shutdown().await?;
+    output.shutdown().await?;
+
+    // The saved choice resolves afresh at startup. Pinning then opts out.
+    let restored = Panel::new(&sink, Default::default());
+    restored.edit(Command::Refresh, Some(headphones.clone()))?;
+    assert!(
+        matches!(&restored.selection.borrow().route, Some(Route::Output { id, .. }) if id == "headset-uid")
+    );
+    restored.edit(
+        Command::Select {
+            id: "device:usb-id".into(),
+        },
+        None,
+    )?;
+    restored.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
+    restored.edit(Command::Refresh, Some(headphones))?;
+    assert!(
+        matches!(&restored.selection.borrow().route, Some(Route::Output { id, .. }) if id == "usb-id")
+    );
+    p.source.shutdown().await;
+    sink.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn saved_audio_resumes_but_offline_off_beats_a_speaker_switch() -> Result<()> {
     let _devices = DEVICES.lock().await;
     reset_devices();
@@ -784,7 +877,7 @@ async fn saved_audio_resumes_but_offline_off_beats_a_speaker_switch() -> Result<
         source.connected(&outgoing);
         output.connected(&incoming);
         if run == 0 {
-            until(|| mac_state.borrow().outputs.len() == 3).await?;
+            until(|| mac_state.borrow().outputs.len() == 4).await?;
             mac.edit(
                 Command::Select {
                     id: "device:headset-uid".into(),
@@ -850,7 +943,7 @@ async fn choosing_sources_on_one_desktop_preserves_independent_links() -> Result
         output.connected(&peer.incoming);
         senders.push((pc, worker));
     }
-    until(|| mac_state.borrow().outputs.len() == 4).await?;
+    until(|| mac_state.borrow().outputs.len() == 5).await?;
     mac.edit(
         Command::Select {
             id: "device:usb-id".into(),
@@ -918,7 +1011,7 @@ async fn audio_is_saved_automatically_and_bound_to_the_exact_pairing() -> Result
     let panel = Panel::new(&sink, state.clone());
     let file = sink.store().dir().join("audio.json");
     panel.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
-    let first = state.borrow().outputs[0].id.clone();
+    let first = state.borrow().outputs[1].id.clone();
     panel.edit(Command::Select { id: first.clone() }, None)?;
     let peer = state.borrow().sources[0].id.clone();
     let local = state.borrow().sources[1].id.clone();
@@ -991,7 +1084,7 @@ async fn audio_is_saved_automatically_and_bound_to_the_exact_pairing() -> Result
     let migrated: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
     assert_eq!(migrated["settings"]["revisions"][&peer], 1);
     assert!(migrated["settings"].get("remember").is_none());
-    let second = state.borrow().outputs[1].id.clone();
+    let second = state.borrow().outputs[2].id.clone();
     restored.edit(Command::Select { id: second }, None)?;
     assert_eq!(state.borrow().sources.len(), 1);
     assert!(
@@ -1034,8 +1127,8 @@ async fn switching_roles_and_stopping_preserve_the_last_choice() -> Result<()> {
     let state = tokio::sync::watch::Sender::default();
     let panel = Panel::new(&sink, state.clone());
     panel.edit(Command::Refresh, Some(Synthetic::outputs()?))?;
-    let speaker = state.borrow().outputs[0].id.clone();
-    let remote = state.borrow().outputs[2].id.clone();
+    let speaker = state.borrow().outputs[1].id.clone();
+    let remote = state.borrow().outputs[3].id.clone();
     panel.edit(
         Command::Select {
             id: speaker.clone(),

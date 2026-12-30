@@ -3,7 +3,9 @@
 `legato_audio::mac::Backend` is a native backend for Apple silicon on macOS 26+.
 For CLI routing see [audio mirroring](audio.md). Listing outputs reads device
 metadata only. Playback uses an output-only HAL Audio Unit pinned to a Core Audio
-device UID. It never changes the default or substitutes another output.
+device UID. The app's **Follow Mac output** option listens for changes to
+the default playback device and reopens playback on its UID. Selecting a
+device by name pins that UID. Neither mode changes the system default.
 
 ## Permission and behavior
 

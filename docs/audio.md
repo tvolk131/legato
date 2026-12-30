@@ -12,7 +12,7 @@ anything else other apps play, across outputs. Legato excludes its own
 playback, never opens the microphone and never changes the system default.
 It leaves the original sound audible. Protected content may be silent.
 
-Choose the speaker or headphones directly. Legato opens one exact output ID.
+Legato opens one physical output at a time.
 macOS excludes devices identified as virtual, aggregate or multi-output.
 Windows can also list virtual endpoints. Their drivers can forward audio to
 several destinations, so check the selected device before sharing.
@@ -22,8 +22,8 @@ several destinations, so check the selected device before sharing.
 Pair the computers and start Sharing on both. Choose one of these ways to
 set up audio.
 
-- **From the Mac**, open **Audio** or the menu bar picker. Choose the
-  MacBook speakers or your headphones. If the PC is your only paired
+- **From the Mac**, open **Audio** or the menu bar picker. Choose
+  **Follow Mac output** or a named speaker or headset. If the PC is your only paired
   computer, you’re done. If you have several, choose the computers to hear
   under **Sources** in Audio.
 - **From the PC**, open **Audio → Choose output…** and select the Mac.
@@ -39,6 +39,17 @@ To reverse direction, choose the PC’s speakers on Windows or choose
 Security → Screen & System Audio Recording** for the signed app if macOS
 requests access or playback from the Mac is silent.
 
+### Switch between AirPods and speakers
+
+Select **Follow Mac output** once on the Mac. When macOS changes its sound
+output, Legato moves the incoming mix to that device even with the menu
+closed. Check the selected output in Control Center if connecting AirPods
+doesn’t switch playback. Legato follows macOS and leaves its settings alone.
+
+**Sound can return to the speakers when headphones disconnect.** For private
+listening, choose the headphones by name. Named outputs stay pinned. Existing
+saved choices keep their behavior until you change them.
+
 ### Switch and stop
 
 - Switch physical outputs on the computer that owns them. Use the Mac menu
@@ -52,9 +63,9 @@ requests access or playback from the Mac is silent.
   mirrored copy while a remote source participates. Leave this off if those
   apps already use the chosen output. Switching speakers keeps the selected
   computers and clears this local option.
-- If a device disconnects, Legato stops playing on it. It never chooses
-  replacement speakers. Reconnect it and use **Retry**, or choose a
-  different output. **Refresh** updates the list when a device is missing.
+- If a named device disconnects, Legato stops playing on it. Reconnect it
+  and use **Retry**, or choose a different output. **Follow Mac output**
+  pauses while macOS has no supported default and resumes when one is available.
 - Both apps save changes automatically. Stopping Sharing pauses audio.
   Restarting or reconnecting restores the arrangement. If only one computer
   had saved an arrangement in an older build, select the output again or
@@ -131,8 +142,10 @@ another speaker. Reconnect the output and restart the commands to try again.
 
 Record OS, architecture, build and output type. Check both directions with
 a known signal and silence. Verify only the authorized peers can hear it.
-Disconnect the selected headphones during playback and confirm the log reports
-device loss, the source stops mirroring and no other speaker takes over.
+Select **Follow Mac output** and close the menu. Switch from MacBook speakers
+to AirPods and back using Control Center. Check that playback follows each
+switch and that the volume setting survives. Then choose the headphones by
+name and disconnect them. Confirm mirroring stops and no other speaker takes over.
 Check input during that failure. In the apps, switch outputs while dragging
 a window, mute each source separately and disable one. Set up Windows to Mac
 from just the Mac, then from just the PC. Verify the exact speaker and mix

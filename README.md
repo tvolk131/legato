@@ -28,8 +28,10 @@ all computers together for protocol 18.
 
 ## Share audio
 
-To hear your PC through your MacBook, choose the MacBook speakers in
-**Audio** on the Mac. With one paired computer, that’s the whole setup.
+To hear your PC through your MacBook, choose **Follow Mac output** in
+**Audio** on the Mac to switch between speakers and AirPods with macOS.
+Choose a named device to keep playback on that device. With one paired
+computer, that’s the whole setup.
 With several, pick the computers you want under **Sources**. You can also
 choose the Mac from the PC. Both apps save the arrangement automatically.
 Choose **Off** on either computer to stop that connection.
